@@ -33,7 +33,7 @@ NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 SERVICES: dict[str, dict[str, Any]] = {
     "hermes": {
         "label": "Hermes",
-        "dir": BASE_MIMO / "hermes-web-remote",
+        "dir": BASE_MIMO / "hermes-remote-control",
         "kind": "python_server",
         "entry": "server.py",
         "watchdog": "watchdog.py",
@@ -48,7 +48,7 @@ SERVICES: dict[str, dict[str, Any]] = {
     },
     "mimo": {
         "label": "Xiaomi MiMo",
-        "dir": BASE_MIMO / "mimocode-web-remote",
+        "dir": BASE_MIMO / "mimocode-remote-control",
         "kind": "python_server",
         "entry": "server.py",
         "watchdog": "watchdog.py",
@@ -63,7 +63,7 @@ SERVICES: dict[str, dict[str, Any]] = {
     },
     "claude": {
         "label": "Claude Code",
-        "dir": BASE_MIMO / "claude-web-remote",
+        "dir": BASE_MIMO / "claude-remote-control",
         "kind": "python_server",
         "entry": "server.py",
         "watchdog": "watchdog.py",
@@ -78,7 +78,7 @@ SERVICES: dict[str, dict[str, Any]] = {
     },
     "codex": {
         "label": "Codex",
-        "dir": BASE_MIMO / "codex-web-remote",
+        "dir": BASE_MIMO / "codex-remote-control",
         "kind": "python_server",
         "entry": "server.py",
         "watchdog": "watchdog.py",
@@ -93,7 +93,7 @@ SERVICES: dict[str, dict[str, Any]] = {
     },
     "dsh": {
         "label": "DeepSeek Harness",
-        "dir": SUITE_DIR / "deepseek-harness",
+        "dir": SUITE_DIR / "deepseek-remote-control",
         "kind": "runner",
         "entry": "runner.py",
         "watchdog": "watchdog.py",
@@ -110,7 +110,7 @@ SERVICES: dict[str, dict[str, Any]] = {
     },
     "kimi": {
         "label": "Kimi Code",
-        "dir": SUITE_DIR / "kimi-code",
+        "dir": SUITE_DIR / "kimi-remote-control",
         "kind": "runner",
         "entry": "runner.py",
         "watchdog": "watchdog.py",
@@ -360,7 +360,7 @@ def get_master_watchdog_pids() -> list[int]:
 def stop_per_project_watchdogs() -> int:
     """Stop legacy or redundant per-service watchdogs so only suite_watchdog runs."""
     pids = find_process_pids_by_match(
-        r"(hermes-web-remote|mimocode-web-remote|claude-web-remote|codex-web-remote|deepseek-harness|kimi-code)\\watchdog\.py"
+        r"(hermes-web-remote|mimocode-web-remote|claude-web-remote|codex-web-remote|hermes-remote-control|mimocode-remote-control|claude-remote-control|codex-remote-control|DeepSeekHarness|KimiCode|deepseek-harness|kimi-code|deepseek-remote-control|kimi-remote-control)\\watchdog\.py"
     )
     killed = 0
     for pid in pids:
@@ -617,8 +617,13 @@ def collect_status(show_tokens: bool = False) -> dict[str, Any]:
         ts_ok = check_tailscale_route(key, serve_text, host)
         clean_url = svc["url_tpl"].format(host=host)
         token_url = None
+        local_token_url = None
         if svc.get("token_url_file"):
             token_url = read_token_url_masked(svc["dir"] / svc["token_url_file"], show_tokens)
+            if token_url:
+                m_tok = re.search(r"([?#]token=[^\s]+)", token_url)
+                if m_tok:
+                    local_token_url = f"http://127.0.0.1:{port}/{m_tok.group(1)}"
         items.append({
             "key": key,
             "label": svc["label"],
@@ -629,6 +634,7 @@ def collect_status(show_tokens: bool = False) -> dict[str, Any]:
             "tailscale_ok": ts_ok,
             "url": clean_url,
             "token_url": token_url,
+            "local_token_url": local_token_url,
             "health": body,
         })
     return {
@@ -650,8 +656,10 @@ def print_status(st: dict[str, Any]) -> None:
         pids = ",".join(str(p) for p in it["pids"]) or "-"
         ts = "OK" if it["tailscale_ok"] else "MISSING"
         print(f"{it['key']:<8} {it['label']:<18} {it['port']:<6} {h:<11} {pids:<12} {ts:<10} {it['url']}")
+        if it.get("local_token_url"):
+            print(f"         -> Local Auth URL:  {it['local_token_url']}")
         if it.get("token_url"):
-            print(f"         -> Auth URL: {it['token_url']}")
+            print(f"         -> Remote Auth URL: {it['token_url']}")
 
 
 def install_autostart() -> tuple[bool, str]:
@@ -704,6 +712,7 @@ def main() -> int:
         p.add_argument("--no-watchdog", action="store_true")
 
     sub.add_parser("repair-tailscale", help="Verify and repair all Tailscale Serve bindings")
+    sub.add_parser("open-local", help="Open all 6 local URLs (with tokens for DSH & Kimi) in browser")
     sub.add_parser("install-autostart", help="Register Windows logon auto-start task")
     sub.add_parser("uninstall-autostart", help="Remove Windows logon auto-start task")
 
@@ -716,6 +725,15 @@ def main() -> int:
         else:
             print_status(st)
         return 0 if all(x["healthy"] and x["tailscale_ok"] for x in st["services"]) else 1
+
+    if args.cmd == "open-local":
+        import webbrowser
+        st = collect_status(show_tokens=True)
+        for it in st["services"]:
+            url = it.get("local_token_url") or f"http://127.0.0.1:{it['port']}/"
+            webbrowser.open_new_tab(url)
+            print(f"Opened {it['key']}: {url.split('token=')[0] + ('token=<hidden>' if 'token=' in url else '')}")
+        return 0
 
     if args.cmd == "repair-tailscale":
         res = repair_tailscale()

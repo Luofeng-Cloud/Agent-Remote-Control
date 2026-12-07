@@ -29,12 +29,12 @@
 
 | Agent 模块 | 接入形态 | 默认端口 / Tailscale 路径 | 会话历史与执行引擎 | 实时同步机制 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`hermes-web-remote`** | 自建 PWA 网关 | `127.0.0.1:9220` → `/app/` | 只读 WAL 打开 `state.db` + `hermes chat -q --resume` | 增量数据库轮询 + 任务树可控中止 |
-| **`mimocode-web-remote`** | 自建 PWA + SSE 网关 | `127.0.0.1:9221` → `/mimo/` | 对接小米 MiMo 桌面本地 HTTP API + `mimocode.db` 离线回退 | 实时代理桌面端 `/v1/sessions/:id/events` SSE（含 15s 心跳） |
-| **`claude-web-remote`** | 自建 PWA + SSE 网关 | `127.0.0.1:9223` → `/claude/` | 扫描 `~/.claude/projects/**/*.jsonl`（含 mtime 缓存）+ `claude -p` (`stdin`) | `stream-json` 增量 Delta SSE 推流 + 多步工具调用 |
-| **`codex-web-remote`** | 自建 PWA + SSE 网关 | `127.0.0.1:9224` → `/codex/` | 读取 `state_5.sqlite` + Rollout `.jsonl` + `codex exec --json -` (`stdin`) | JSONL 事件增量 SSE 推流 + 原生 `codex.exe` 进程树管控 |
-| **`deepseek-harness`** | 官方 Web 守护封装 | `127.0.0.1:3080` → `/dsh/` | 官方 `@deepseek-ai/dsh` + `@deepseek-ai/dsh-web-app`（Token + 30 天签名 Cookie） | 官方原生 Web UI + `runner.py` 自动化启动 |
-| **`kimi-code`** | 官方 Web 守护封装 | `127.0.0.1:58627` → `:8443/` | 官方 `@moonshot-ai/kimi-code` (`kimi web` + 持久 `~/.kimi-code/server.token`) | 官方原生 Web UI + `runner.py` 自动化启动 |
+| **`hermes-remote-control`** | 自建 PWA 网关 | `127.0.0.1:9220` → `/app/` | 只读 WAL 打开 `state.db` + `hermes chat -q --resume` | 增量数据库轮询 + 任务树可控中止 |
+| **`mimocode-remote-control`** | 自建 PWA + SSE 网关 | `127.0.0.1:9221` → `/mimo/` | 对接小米 MiMo 桌面本地 HTTP API + `mimocode.db` 离线回退 | 实时代理桌面端 `/v1/sessions/:id/events` SSE（含 15s 心跳） |
+| **`claude-remote-control`** | 自建 PWA + SSE 网关 | `127.0.0.1:9223` → `/claude/` | 扫描 `~/.claude/projects/**/*.jsonl`（含 mtime 缓存）+ `claude -p` (`stdin`) | `stream-json` 增量 Delta SSE 推流 + 多步工具调用 |
+| **`codex-remote-control`** | 自建 PWA + SSE 网关 | `127.0.0.1:9224` → `/codex/` | 读取 `state_5.sqlite` + Rollout `.jsonl` + `codex exec --json -` (`stdin`) | JSONL 事件增量 SSE 推流 + 原生 `codex.exe` 进程树管控 |
+| **`deepseek-remote-control`** | 官方 Web 守护封装 | `127.0.0.1:3080` → `/dsh/` | 官方 `@deepseek-ai/dsh` + `@deepseek-ai/dsh-web-app`（Token + 30 天签名 Cookie） | 官方原生 Web UI + `runner.py` 自动化启动 |
+| **`kimi-remote-control`** | 官方 Web 守护封装 | `127.0.0.1:58627` → `:8443/` | 官方 `@moonshot-ai/kimi-code` (`kimi web` + 持久 `~/.kimi-code/server.token`) | 官方原生 Web UI + `runner.py` 自动化启动 |
 
 ---
 
@@ -104,12 +104,12 @@ Agent-Remote-Control/
 ├── suite_ctl.py                  # 6 合 1 统一控制 CLI（启停/状态/Tailscale修复/开机自启）
 ├── suite_watchdog.py             # 统一单实例总守护进程
 ├── AI远程网页总控.bat             # Windows 交互式 6 合 1 总控面板
-├── hermes-web-remote/            # [独立模块] Hermes Agent Web 控制台 (:9220 -> /app)
-├── mimocode-web-remote/          # [独立模块] Xiaomi MiMo Desktop Web 控制台 (:9221 -> /mimo)
-├── claude-web-remote/            # [独立模块] Claude Code Web 控制台 (:9223 -> /claude)
-├── codex-web-remote/             # [独立模块] Codex Web 控制台 (:9224 -> /codex)
-├── deepseek-harness/             # [独立模块] DeepSeek Harness 官方 dsh web 封装 (:3080 -> /dsh)
-└── kimi-code/                    # [独立模块] Kimi Code 官方 kimi web 封装 (:58627 -> :8443/)
+├── hermes-remote-control/            # [独立模块] Hermes Agent Web 控制台 (:9220 -> /app)
+├── mimocode-remote-control/          # [独立模块] Xiaomi MiMo Desktop Web 控制台 (:9221 -> /mimo)
+├── claude-remote-control/            # [独立模块] Claude Code Web 控制台 (:9223 -> /claude)
+├── codex-remote-control/             # [独立模块] Codex Web 控制台 (:9224 -> /codex)
+├── deepseek-remote-control/             # [独立模块] DeepSeek Harness 官方 dsh web 封装 (:3080 -> /dsh)
+└── kimi-remote-control/                    # [独立模块] Kimi Code 官方 kimi web 封装 (:58627 -> :8443/)
 ```
 
 ---
@@ -119,7 +119,7 @@ Agent-Remote-Control/
 ### 环境依赖
 - **操作系统**：Windows 10 / 11 (x64)（4 套 Python 网关核心亦兼容 Linux / macOS 的 Python 3.10+）
 - **Python**：3.10 及以上版本（4 套网关与总控均 **仅使用 Python 标准库**，无需额外 `pip install`）
-- **Node.js**：仅运行 `deepseek-harness`、`kimi-code` 或需通过 npm 安装 `claude` / `codex` CLI 时需要 Node.js 20+
+- **Node.js**：仅运行 `deepseek-remote-control`、`kimi-remote-control` 或需通过 npm 安装 `claude` / `codex` CLI 时需要 Node.js 20+
 - **Tailscale**：本机与手机端安装并登录同一个 Tailscale 账号（仅本机 `127.0.0.1` 访问时可不装）
 
 ### 方式一：全套 6 合 1 总控启动（适合同时使用多个 Agent）
@@ -129,7 +129,7 @@ git clone https://github.com/Luofeng-Cloud/Agent-Remote-Control.git
 cd Agent-Remote-Control
 ```
 
-1. **交互式启动（Windows）**：直接双击根目录 **`AI远程网页总控.bat`**，选择 `[1]` 一键启动并自动校验 Tailscale Serve 映射与总守护；选择 `[6]` 可注册登录后延迟 15 秒自动静默启动。
+1. **交互式启动（Windows）**：直接双击根目录 **`AI远程网页总控.bat`**，选择 `[1]` 一键启动并自动校验 Tailscale Serve 映射与总守护；选择 `[7]` 可在默认浏览器一键打开全套本机入口（含 DSH/Kimi 令牌直登）；选择 `[6]` 可注册登录后延迟 15 秒自动静默启动。
 2. **命令行总控**：
 
 ```powershell
@@ -138,6 +138,9 @@ python -X utf8 suite_ctl.py start all
 
 # 查看 6 个服务状态与访问地址（加 --show-tokens 显示 DSH/Kimi 完整令牌）
 python -X utf8 suite_ctl.py status
+
+# 在默认浏览器一键打开全套本机 127.0.0.1 入口（自动携带 DSH/Kimi 令牌）
+python -X utf8 suite_ctl.py open-local
 
 # 按需单独重启或停止某个服务 (hermes / mimo / claude / codex / dsh / kimi)
 python -X utf8 suite_ctl.py restart mimo
@@ -156,26 +159,26 @@ python -X utf8 suite_ctl.py stop all
 git clone --filter=blob:none --no-checkout https://github.com/Luofeng-Cloud/Agent-Remote-Control.git
 cd Agent-Remote-Control
 git sparse-checkout init --cone
-# 按需替换为：hermes-web-remote / mimocode-web-remote / claude-web-remote / codex-web-remote / deepseek-harness / kimi-code
-git sparse-checkout set claude-web-remote
+# 按需替换为：hermes-remote-control / mimocode-remote-control / claude-remote-control / codex-remote-control / deepseek-remote-control / kimi-remote-control
+git sparse-checkout set claude-remote-control
 git checkout main
 ```
 
 ### 方法 B：进入对应子目录一键独立启动
 
 > [!TIP]
-> 4 套自建网关（`hermes-web-remote`、`mimocode-web-remote`、`claude-web-remote`、`codex-web-remote`）均内置开箱初始化逻辑：若无 `.env`，双击对应目录内的 **`启动网站.bat`** 会自动复制 `.env.example`、生成随机初始密码与随机签名密钥、配置 `tailscale serve` 并直接在终端打印本机和你的 Tailscale 专属访问地址。
-> `deepseek-harness` 与 `kimi-code` 首次启动如检测到缺少依赖，会自动执行 `npm install` 完成安装并拉起官方网页。
+> 4 套自建网关（`hermes-remote-control`、`mimocode-remote-control`、`claude-remote-control`、`codex-remote-control`）均内置开箱初始化逻辑：若无 `.env`，双击对应目录内的 **`启动网站.bat`** 会自动复制 `.env.example`、生成随机初始密码与随机签名密钥、配置 `tailscale serve` 并直接在终端打印本机和你的 Tailscale 专属访问地址。
+> `deepseek-remote-control` 与 `kimi-remote-control` 首次启动如检测到缺少依赖，会自动执行 `npm install` 完成安装并拉起官方网页。
 
 <details>
 <summary><b>展开查看各独立模块快速上手与环境变量说明</b></summary>
 
-1. **`hermes-web-remote`**：本机需已配置 Hermes CLI（`%LOCALAPPDATA%\hermes` 或 `PATH`）。双击 `启动网站.bat` 或运行 `python -X utf8 server.py`；配置项见 `hermes-web-remote/.env.example`。
-2. **`mimocode-web-remote`**：建议先开启小米 MiMo 桌面端以启用原生 SSE 实时流；即使关闭桌面端仍可通过只读 `mimocode.db` 回看全部历史会话。
-3. **`claude-web-remote`**：需提前在终端执行 `claude auth login` 或在 `claude-web-remote/.env` 中填入 `ANTHROPIC_API_KEY`。支持模型切换与 `low/medium/high/xhigh/max` 思考强度调节。
-4. **`codex-web-remote`**：需提前执行 `codex login` 或在 `codex-web-remote/.env` 中填入 `OPENAI_API_KEY`。支持模型切换与 `low/medium/high/xhigh` 思考深度调节。
-5. **`deepseek-harness`**：需先在对应目录或全局安装 `@deepseek-ai/dsh` 并完成官方认证。启动后从同目录 `dsh-url.txt` 获取带 `?token=...` 一次性登录链接完成浏览器授权（Cookie 有效期内可直接访问 `/dsh/`）。
-6. **`kimi-code`**：需先在对应目录或全局安装 `@moonshot-ai/kimi-code` 并完成登录。默认复用 `~/.kimi-code/server.token` 持久令牌，暴露于 `:8443/`（官方前端资源固定使用根路径 `/`）。
+1. **`hermes-remote-control`**：本机需已配置 Hermes CLI（`%LOCALAPPDATA%\hermes` 或 `PATH`）。双击 `启动网站.bat` 或运行 `python -X utf8 server.py`；配置项见 `hermes-remote-control/.env.example`。
+2. **`mimocode-remote-control`**：建议先开启小米 MiMo 桌面端以启用原生 SSE 实时流；即使关闭桌面端仍可通过只读 `mimocode.db` 回看全部历史会话。
+3. **`claude-remote-control`**：需提前在终端执行 `claude auth login` 或在 `claude-remote-control/.env` 中填入 `ANTHROPIC_API_KEY`。支持模型切换与 `low/medium/high/xhigh/max` 思考强度调节。
+4. **`codex-remote-control`**：需提前执行 `codex login` 或在 `codex-remote-control/.env` 中填入 `OPENAI_API_KEY`。支持模型切换与 `low/medium/high/xhigh` 思考深度调节。
+5. **`deepseek-remote-control`**：需先在对应目录或全局安装 `@deepseek-ai/dsh` 并完成官方认证。启动后从同目录 `dsh-url.txt` 获取带 `?token=...` 一次性登录链接完成浏览器授权（Cookie 有效期内可直接访问 `/dsh/`）。
+6. **`kimi-remote-control`**：需先在对应目录或全局安装 `@moonshot-ai/kimi-code` 并完成登录。默认复用 `~/.kimi-code/server.token` 持久令牌，暴露于 `:8443/`（官方前端资源固定使用根路径 `/`）。
 
 </details>
 

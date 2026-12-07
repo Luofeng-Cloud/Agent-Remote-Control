@@ -32,16 +32,18 @@ echo  [3] 重启指定单个服务 (hermes/mimo/claude/codex/dsh/kimi)
 echo  [4] 显示完整访问网址（含 DSH / Kimi 认证参数）
 echo  [5] 修复 Tailscale Serve 映射路由
 echo  [6] 重新注册开机登录后 15 秒自启任务
+echo  [7] 在默认浏览器一键打开全套本机入口 (含 DSH/Kimi 令牌直登)
 echo  [0] 退出
 echo.
 set "CHOICE="
-set /p "CHOICE=请选择操作编号 [0-6]: "
+set /p "CHOICE=请选择操作编号 [0-7]: "
 if "%CHOICE%"=="1" goto do_start
 if "%CHOICE%"=="2" goto do_stop
 if "%CHOICE%"=="3" goto do_restart_one
 if "%CHOICE%"=="4" goto do_tokens
 if "%CHOICE%"=="5" goto do_repair_ts
 if "%CHOICE%"=="6" goto do_autostart
+if "%CHOICE%"=="7" goto do_open_local
 if "%CHOICE%"=="0" exit /b 0
 goto menu
 
@@ -83,3 +85,10 @@ echo.
 "%PY_EXE%" -X utf8 "%~dp0suite_ctl.py" install-autostart
 pause
 goto menu
+
+:do_open_local
+echo.
+"%PY_EXE%" -X utf8 "%~dp0suite_ctl.py" open-local
+pause
+goto menu
+
