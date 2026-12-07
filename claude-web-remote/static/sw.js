@@ -1,4 +1,4 @@
-const CACHE_NAME = "claude-remote-v2";
+const CACHE_NAME = "claude-remote-v3";
 const CORE_ASSETS = [
   "./",
   "./static/marked.min.js?v=20261022b",

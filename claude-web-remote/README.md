@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="static/icon-192.png" alt="Claude Code Web Remote" width="72" height="72" />
+
 # Claude Code Web Remote
 
 **Claude Code CLI 移动端 PWA + stream-json 增量 SSE 网关**

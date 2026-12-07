@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="hermes-web-remote/static/icon-192.png" alt="Hermes" width="56" height="56" />&nbsp;&nbsp;<img src="mimocode-web-remote/static/icon-192.png" alt="MiMo" width="56" height="56" />&nbsp;&nbsp;<img src="claude-web-remote/static/icon-192.png" alt="Claude" width="56" height="56" />&nbsp;&nbsp;<img src="codex-web-remote/static/icon-192.png" alt="Codex" width="56" height="56" />
+<img src="docs/assets/hermes.png" alt="Hermes" width="56" height="56" />&nbsp;&nbsp;<img src="docs/assets/mimo.png" alt="Xiaomi MiMo" width="56" height="56" />&nbsp;&nbsp;<img src="docs/assets/claude.png" alt="Claude Code" width="56" height="56" />&nbsp;&nbsp;<img src="docs/assets/codex.png" alt="Codex" width="56" height="56" />&nbsp;&nbsp;<img src="docs/assets/deepseek.png" alt="DeepSeek Harness" width="56" height="56" />&nbsp;&nbsp;<img src="docs/assets/kimi.png" alt="Kimi Code" width="56" height="56" />
 
 # Agent Web Remote
 
@@ -100,6 +100,7 @@ Agent-Web-Remote/
 ├── README.md                     # 总项目说明文档
 ├── .gitignore                    # 运行态数据、密钥与依赖排除规则
 ├── .env.example                  # 全局说明模板
+├── docs/assets/                  # 6 家官方品牌统一规格圆角图标
 ├── suite_ctl.py                  # 6 合 1 统一控制 CLI（启停/状态/Tailscale修复/开机自启）
 ├── suite_watchdog.py             # 统一单实例总守护进程
 ├── AI远程网页总控.bat             # Windows 交互式 6 合 1 总控面板

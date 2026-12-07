@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="static/icon-192.png" alt="Codex Web Remote" width="72" height="72" />
+
 # Codex Web Remote
 
 **Codex CLI 移动端 PWA + JSONL 实时流式网关**

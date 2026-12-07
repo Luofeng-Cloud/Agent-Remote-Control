@@ -1,4 +1,4 @@
-const CACHE_NAME = "hermes-remote-v2";
+const CACHE_NAME = "hermes-remote-v3";
 const PRECACHE_ASSETS = [
   "./",
   "./static/marked.min.js?v=20261022b",

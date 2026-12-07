@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/icon-192.png" alt="Kimi Code Web Launcher" width="72" height="72" />
+
 # Kimi Code Web Launcher
 
 **官方 `kimi web` 的 Windows 进程管理、单实例守护与 Tailscale `:8443` 反代封装**

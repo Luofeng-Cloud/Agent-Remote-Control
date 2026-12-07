@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="static/icon-192.png" alt="Hermes Web Remote" width="72" height="72" />
+
 # Hermes Web Remote
 
 **Hermes Agent 移动端 PWA 远程控制台（SQLite WAL 只读 + CLI 异步续写）**

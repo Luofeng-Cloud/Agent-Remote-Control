@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/icon-192.png" alt="DeepSeek Harness Web Launcher" width="72" height="72" />
+
 # DeepSeek Harness Web Launcher
 
 **官方 `dsh web` 的 Windows 进程管理、单实例守护与 Tailscale Serve 封装**

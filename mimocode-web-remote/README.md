@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="static/icon-192.png" alt="MiMo Desktop Web Remote" width="72" height="72" />
+
 # MiMo Desktop Web Remote
 
 **Xiaomi MiMo 桌面端实时 SSE 远程控制台（支持离线 SQLite 历史回退）**
