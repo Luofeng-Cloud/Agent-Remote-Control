@@ -1,0 +1,185 @@
+<div align="center">
+
+<img src="hermes-web-remote/static/icon-192.png" alt="Hermes" width="56" height="56" />&nbsp;&nbsp;<img src="mimocode-web-remote/static/icon-192.png" alt="MiMo" width="56" height="56" />&nbsp;&nbsp;<img src="claude-web-remote/static/icon-192.png" alt="Claude" width="56" height="56" />&nbsp;&nbsp;<img src="codex-web-remote/static/icon-192.png" alt="Codex" width="56" height="56" />
+
+# Agent Web Remote
+
+**零公网暴露、一键开箱的 6 合 1 AI Coding Agent 移动端 PWA 远程控制台套件**
+
+*Zero-exposure, Tailscale-tunneled 6-in-1 mobile PWA & remote web gateway suite for AI Coding Agents.*
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square)](./LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![Dependencies](https://img.shields.io/badge/Gateway_Deps-Stdlib_Only-10B981?style=flat-square)](https://docs.python.org/3/library/)
+[![Tunnel](https://img.shields.io/badge/Tunnel-Tailscale_Serve-0F172A?style=flat-square&logo=tailscale&logoColor=white)](https://tailscale.com/)
+[![PWA](https://img.shields.io/badge/PWA-Installable-5B8CFF?style=flat-square&logo=pwa&logoColor=white)](https://web.dev/progressive-web-apps/)
+
+[核心矩阵](#核心能力与适配矩阵) · [系统架构](#系统架构与工程原理) · [目录结构](#源码目录结构) · [从源码运行](#从源码运行-run-from-source) · [单 Agent 独立运行](#按需单独运行单个-agent) · [开源协议](#开源协议)
+
+</div>
+
+---
+
+> [!IMPORTANT]
+> **零公网端口暴露原则**：全部本地服务与网关严格绑定 `127.0.0.1` 回环地址，绝不直接暴露到局域网或公网；远程访问通过 **Tailscale Serve**（WireGuard 端到端加密内网 HTTPS 反代）与本地独立鉴权体系实现双重安全闭环。
+
+## 核心能力与适配矩阵
+
+本套件采用 **“分形态双路线架构”**：对已有官方本地 Web UI 的 Agent 直接封装进程管理器与守护路由；对无现成远程网页的 Agent 提供纯 Python 标准库编写的轻量 PWA + SSE 网关，并内置可单进程托管全套服务的 **6 合 1 总控中心**。**每个子目录均可完全独立运行，互不依赖。**
+
+| Agent 模块 | 接入形态 | 默认端口 / Tailscale 路径 | 会话历史与执行引擎 | 实时同步机制 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`hermes-web-remote`** | 自建 PWA 网关 | `127.0.0.1:9220` → `/app/` | 只读 WAL 打开 `state.db` + `hermes chat -q --resume` | 增量数据库轮询 + 任务树可控中止 |
+| **`mimocode-web-remote`** | 自建 PWA + SSE 网关 | `127.0.0.1:9221` → `/mimo/` | 对接小米 MiMo 桌面本地 HTTP API + `mimocode.db` 离线回退 | 实时代理桌面端 `/v1/sessions/:id/events` SSE（含 15s 心跳） |
+| **`claude-web-remote`** | 自建 PWA + SSE 网关 | `127.0.0.1:9223` → `/claude/` | 扫描 `~/.claude/projects/**/*.jsonl`（含 mtime 缓存）+ `claude -p` (`stdin`) | `stream-json` 增量 Delta SSE 推流 + 多步工具调用 |
+| **`codex-web-remote`** | 自建 PWA + SSE 网关 | `127.0.0.1:9224` → `/codex/` | 读取 `state_5.sqlite` + Rollout `.jsonl` + `codex exec --json -` (`stdin`) | JSONL 事件增量 SSE 推流 + 原生 `codex.exe` 进程树管控 |
+| **`deepseek-harness`** | 官方 Web 守护封装 | `127.0.0.1:3080` → `/dsh/` | 官方 `@deepseek-ai/dsh` + `@deepseek-ai/dsh-web-app`（Token + 30 天签名 Cookie） | 官方原生 Web UI + `runner.py` 自动化启动 |
+| **`kimi-code`** | 官方 Web 守护封装 | `127.0.0.1:58627` → `:8443/` | 官方 `@moonshot-ai/kimi-code` (`kimi web` + 持久 `~/.kimi-code/server.token`) | 官方原生 Web UI + `runner.py` 自动化启动 |
+
+---
+
+## 系统架构与工程原理
+
+```mermaid
+flowchart TD
+    subgraph Client ["移动端 PWA / 桌面浏览器"]
+        Mobile["独立 PWA 窗口 / 移动端浏览器"]
+        SW["Service Worker (api 与 SSE 零缓存旁路)"]
+    end
+
+    subgraph Tailnet ["Tailscale 私有加密网络"]
+        TS["Tailscale Serve (HTTPS 自动反代)"]
+    end
+
+    subgraph Control ["统一总控与单实例守护"]
+        CTL["suite_ctl.py / AI远程网页总控.bat"]
+        WD["suite_watchdog.py (Named Mutex 单实例 + 指数退避)"]
+    end
+
+    subgraph Gateways ["4 套自建 Stdlib 网关 + 2 套官方封装"]
+        PYGW["Hermes / MiMo / Claude / Codex (server.py)"]
+        OFF["DSH / Kimi (runner.py -> Node Web UI)"]
+    end
+
+    Mobile -- "私有 HTTPS 访问" --> TS
+    Mobile -. "静态依赖缓存 / 离线兜底" .-> SW
+    TS -- "内网反向代理 (127.0.0.1)" --> PYGW
+    TS -- "内网反向代理 (127.0.0.1)" --> OFF
+    WD -. "30s 无代理直连探活 & Tailscale 路由自愈" .-> PYGW
+    WD -. "30s 无代理直连探活 & 故障自愈" .-> OFF
+    CTL -- "统一启停 / 状态审计 / 开机自启" --> WD
+```
+
+<details>
+<summary><b>展开查看核心工程设计与安全加固机制</b></summary>
+
+1. **零硬编码凭证与全自动初始化**：4 套自建网关在首次启动或未配置密码/`MIMOCODE_WEB_SECRET` 等密钥时，自动在本地 `.env` 生成随机高强度口令与 **32 字节安全随机 HMAC 签名密钥**并打印展示，源码树中零明文私钥残留。
+2. **多维度安全防护边界**：
+   - 登录 Cookie 启用 `HttpOnly; SameSite=Lax`（在 `X-Forwarded-Proto: https` 下自动附加 `Secure`），鉴权采用 `hmac.compare_digest` 恒定时间比对；
+   - 所有写入接口强制同源 `Origin` + 自定义请求头防 CSRF 校验，登录接口内置按 IP 滑动窗口限流（连续 8 次失败返回 `429`）；
+   - `/api/file` 严格限制在 `uploads/` 与授权工作区根目录下，拦截 `.env`/`.key`/`auth.json`/`*.db` 等敏感文件，并对 `.html`/`.svg` 等主动附加 `Content-Disposition: attachment`、`X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: sandbox` 杜绝同源 XSS；
+   - 严谨修复 HTTP/1.1 Keep-Alive 长连接中 `HEAD` 后紧跟 `GET` 的状态复用问题。
+3. **流畅的移动端 PWA 与 SSE 增量渲染**：
+   - `manifest.webmanifest` 使用相对于清单自身目录的 `"../"` 作用域并拆分独立 `"any"` 与 `"maskable"` 图标声明，彻底兼容独立桌面安装；
+   - MiMo / Claude / Codex 均支持实时 SSE 增量推流、15 秒 `: keepalive` 防断连心跳、后台隐藏自动暂停轮询、恢复防抖锁与 `requestAnimationFrame` 合并渲染（思考折叠块与正文分离，不打断交互）；
+   - 支持 iOS 安全区 `env(safe-area-inset-top)`、`100dvh` 动态键盘视口适配、代码一键复制、Office/PDF/图表/音视频离线本地预览（内置完整前端库，无第三方 CDN 依赖）与实时 **停止生成 (`abort`)**。
+4. **工业级守护与防重启风暴体系**：
+   - `suite_watchdog.py` 及各独立 `watchdog.py` 均使用 **Windows Named Mutex** 防双开（若检测到总守护运行，分守护自动优雅退让）；
+   - 强制绕过系统代理（`ProxyHandler({})`）探活本地回环端口，防止代理工具波动误杀健康服务；
+   - 具备启动宽限期、指数退避冷却（`10s → 30s → 60s → 180s → 300s`）、子进程整树清理（`taskkill /F /T`）、进程名防 PID 复用校验与日志自动轮转。
+
+</details>
+
+---
+
+## 源码目录结构
+
+```text
+Agent-Web-Remote/
+├── LICENSE                       # Apache-2.0 开源协议
+├── README.md                     # 总项目说明文档
+├── .gitignore                    # 运行态数据、密钥与依赖排除规则
+├── .env.example                  # 全局说明模板
+├── suite_ctl.py                  # 6 合 1 统一控制 CLI（启停/状态/Tailscale修复/开机自启）
+├── suite_watchdog.py             # 统一单实例总守护进程
+├── AI远程网页总控.bat             # Windows 交互式 6 合 1 总控面板
+├── hermes-web-remote/            # [独立模块] Hermes Agent Web 控制台 (:9220 -> /app)
+├── mimocode-web-remote/          # [独立模块] Xiaomi MiMo Desktop Web 控制台 (:9221 -> /mimo)
+├── claude-web-remote/            # [独立模块] Claude Code Web 控制台 (:9223 -> /claude)
+├── codex-web-remote/             # [独立模块] Codex Web 控制台 (:9224 -> /codex)
+├── deepseek-harness/             # [独立模块] DeepSeek Harness 官方 dsh web 封装 (:3080 -> /dsh)
+└── kimi-code/                    # [独立模块] Kimi Code 官方 kimi web 封装 (:58627 -> :8443/)
+```
+
+---
+
+## 从源码运行 (Run from Source)
+
+### 环境依赖
+- **操作系统**：Windows 10 / 11 (x64)（4 套 Python 网关核心亦兼容 Linux / macOS 的 Python 3.10+）
+- **Python**：3.10 及以上版本（4 套网关与总控均 **仅使用 Python 标准库**，无需额外 `pip install`）
+- **Node.js**：仅运行 `deepseek-harness`、`kimi-code` 或需通过 npm 安装 `claude` / `codex` CLI 时需要 Node.js 20+
+- **Tailscale**：本机与手机端安装并登录同一个 Tailscale 账号（仅本机 `127.0.0.1` 访问时可不装）
+
+### 方式一：全套 6 合 1 总控启动（适合同时使用多个 Agent）
+
+```bash
+git clone https://github.com/Luofeng-Cloud/Agent-Web-Remote.git
+cd Agent-Web-Remote
+```
+
+1. **交互式启动（Windows）**：直接双击根目录 **`AI远程网页总控.bat`**，选择 `[1]` 一键启动并自动校验 Tailscale Serve 映射与总守护；选择 `[6]` 可注册登录后延迟 15 秒自动静默启动。
+2. **命令行总控**：
+
+```powershell
+# 一键启动所有 6 个服务与总守护
+python -X utf8 suite_ctl.py start all
+
+# 查看 6 个服务状态与访问地址（加 --show-tokens 显示 DSH/Kimi 完整令牌）
+python -X utf8 suite_ctl.py status
+
+# 按需单独重启或停止某个服务 (hermes / mimo / claude / codex / dsh / kimi)
+python -X utf8 suite_ctl.py restart mimo
+python -X utf8 suite_ctl.py stop all
+```
+
+---
+
+## 按需单独运行单个 Agent
+
+如果你只需要使用其中 **1 个 Agent**，无需拉取或启动其他 5 个模块：
+
+### 方法 A：使用 Git Sparse Checkout 仅克隆单个子目录
+
+```bash
+git clone --filter=blob:none --no-checkout https://github.com/Luofeng-Cloud/Agent-Web-Remote.git
+cd Agent-Web-Remote
+git sparse-checkout init --cone
+# 按需替换为：hermes-web-remote / mimocode-web-remote / claude-web-remote / codex-web-remote / deepseek-harness / kimi-code
+git sparse-checkout set claude-web-remote
+git checkout main
+```
+
+### 方法 B：进入对应子目录一键独立启动
+
+> [!TIP]
+> 4 套自建网关（`hermes-web-remote`、`mimocode-web-remote`、`claude-web-remote`、`codex-web-remote`）均内置开箱初始化逻辑：若无 `.env`，双击对应目录内的 **`启动网站.bat`** 会自动复制 `.env.example`、生成随机初始密码与随机签名密钥、配置 `tailscale serve` 并直接在终端打印本机和你的 Tailscale 专属访问地址。
+> `deepseek-harness` 与 `kimi-code` 首次启动如检测到缺少依赖，会自动执行 `npm install` 完成安装并拉起官方网页。
+
+<details>
+<summary><b>展开查看各独立模块快速上手与环境变量说明</b></summary>
+
+1. **`hermes-web-remote`**：本机需已配置 Hermes CLI（`%LOCALAPPDATA%\hermes` 或 `PATH`）。双击 `启动网站.bat` 或运行 `python -X utf8 server.py`；配置项见 `hermes-web-remote/.env.example`。
+2. **`mimocode-web-remote`**：建议先开启小米 MiMo 桌面端以启用原生 SSE 实时流；即使关闭桌面端仍可通过只读 `mimocode.db` 回看全部历史会话。
+3. **`claude-web-remote`**：需提前在终端执行 `claude auth login` 或在 `claude-web-remote/.env` 中填入 `ANTHROPIC_API_KEY`。支持模型切换与 `low/medium/high/xhigh/max` 思考强度调节。
+4. **`codex-web-remote`**：需提前执行 `codex login` 或在 `codex-web-remote/.env` 中填入 `OPENAI_API_KEY`。支持模型切换与 `low/medium/high/xhigh` 思考深度调节。
+5. **`deepseek-harness`**：需先在对应目录或全局安装 `@deepseek-ai/dsh` 并完成官方认证。启动后从同目录 `dsh-url.txt` 获取带 `?token=...` 一次性登录链接完成浏览器授权（Cookie 有效期内可直接访问 `/dsh/`）。
+6. **`kimi-code`**：需先在对应目录或全局安装 `@moonshot-ai/kimi-code` 并完成登录。默认复用 `~/.kimi-code/server.token` 持久令牌，暴露于 `:8443/`（官方前端资源固定使用根路径 `/`）。
+
+</details>
+
+---
+
+## 开源协议
+
+本项目基于 **[Apache License 2.0](./LICENSE)** 协议开源。

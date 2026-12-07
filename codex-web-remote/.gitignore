@@ -1,0 +1,28 @@
+# Secrets & local runtime state
+.env
+.env.*
+!.env.example
+*.log
+*.log.*
+*.pid
+*.bak
+dsh-url.txt
+kimi-url.txt
+sessions_meta.json
+local_sessions/
+uploads/*
+!uploads/.gitkeep
+
+# Python & Node deps / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+node_modules/
+package-lock.json
+
+# OS / Build artifacts
+.DS_Store
+Thumbs.db
+*.zip
