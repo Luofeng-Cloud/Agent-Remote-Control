@@ -2,7 +2,7 @@
 chcp 936 >nul
 cd /d "%~dp0"
 set "PYTHONPATH=%~dp0"
-title AI 远程网页总控中心 (6 合 1)
+title Agent Remote Control 总控中心 (6 合 1)
 
 set "PY_EXE="
 if exist "%LOCALAPPDATA%\hermes\hermes-agent\.hermes-runtime\python\cpython-3.11-windows-x86_64-none\python.exe" set "PY_EXE=%LOCALAPPDATA%\hermes\hermes-agent\.hermes-runtime\python\cpython-3.11-windows-x86_64-none\python.exe"
@@ -21,7 +21,7 @@ if not defined PY_EXE (
 :menu
 cls
 echo ================================================================
-echo          AI Agent 远程网页总控中心 (Tailscale 6 合 1)
+echo          Agent Remote Control 总控中心 (Tailscale 6 合 1)
 echo ================================================================
 echo.
 "%PY_EXE%" -X utf8 "%~dp0suite_ctl.py" status

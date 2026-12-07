@@ -15,7 +15,7 @@
 ---
 
 > [!IMPORTANT]
-> 本模块设计为**100% 独立运行单元**（所属总套件 [Agent-Web-Remote](https://github.com/Luofeng-Cloud/Agent-Web-Remote)），仅绑定 `127.0.0.1:3080`，建议搭配 Tailscale Serve 访问，不向公网裸露任何端口。
+> 本模块设计为**100% 独立运行单元**（所属总套件 [Agent-Remote-Control](https://github.com/Luofeng-Cloud/Agent-Remote-Control)），仅绑定 `127.0.0.1:3080`，建议搭配 Tailscale Serve 访问，不向公网裸露任何端口。
 
 ## 环境准备
 

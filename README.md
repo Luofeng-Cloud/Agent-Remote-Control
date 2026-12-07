@@ -2,7 +2,7 @@
 
 <img src="docs/assets/hermes.png" alt="Hermes" width="56" height="56" />&nbsp;&nbsp;<img src="docs/assets/mimo.png" alt="Xiaomi MiMo" width="56" height="56" />&nbsp;&nbsp;<img src="docs/assets/claude.png" alt="Claude Code" width="56" height="56" />&nbsp;&nbsp;<img src="docs/assets/codex.png" alt="Codex" width="56" height="56" />&nbsp;&nbsp;<img src="docs/assets/deepseek.png" alt="DeepSeek Harness" width="56" height="56" />&nbsp;&nbsp;<img src="docs/assets/kimi.png" alt="Kimi Code" width="56" height="56" />
 
-# Agent Web Remote
+# Agent Remote Control
 
 **零公网暴露、一键开箱的 6 合 1 AI Coding Agent 移动端 PWA 远程控制台套件**
 
@@ -95,7 +95,7 @@ flowchart TD
 ## 源码目录结构
 
 ```text
-Agent-Web-Remote/
+Agent-Remote-Control/
 ├── LICENSE                       # Apache-2.0 开源协议
 ├── README.md                     # 总项目说明文档
 ├── .gitignore                    # 运行态数据、密钥与依赖排除规则
@@ -125,8 +125,8 @@ Agent-Web-Remote/
 ### 方式一：全套 6 合 1 总控启动（适合同时使用多个 Agent）
 
 ```bash
-git clone https://github.com/Luofeng-Cloud/Agent-Web-Remote.git
-cd Agent-Web-Remote
+git clone https://github.com/Luofeng-Cloud/Agent-Remote-Control.git
+cd Agent-Remote-Control
 ```
 
 1. **交互式启动（Windows）**：直接双击根目录 **`AI远程网页总控.bat`**，选择 `[1]` 一键启动并自动校验 Tailscale Serve 映射与总守护；选择 `[6]` 可注册登录后延迟 15 秒自动静默启动。
@@ -153,8 +153,8 @@ python -X utf8 suite_ctl.py stop all
 ### 方法 A：使用 Git Sparse Checkout 仅克隆单个子目录
 
 ```bash
-git clone --filter=blob:none --no-checkout https://github.com/Luofeng-Cloud/Agent-Web-Remote.git
-cd Agent-Web-Remote
+git clone --filter=blob:none --no-checkout https://github.com/Luofeng-Cloud/Agent-Remote-Control.git
+cd Agent-Remote-Control
 git sparse-checkout init --cone
 # 按需替换为：hermes-web-remote / mimocode-web-remote / claude-web-remote / codex-web-remote / deepseek-harness / kimi-code
 git sparse-checkout set claude-web-remote

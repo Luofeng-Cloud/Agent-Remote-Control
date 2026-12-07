@@ -21,7 +21,7 @@ from typing import Any
 SUITE_DIR = Path(__file__).resolve().parent
 BASE_MIMO = SUITE_DIR
 DEFAULT_TAILSCALE_HOST = "your-node.ts.net"
-TASK_NAME = "AI_Web_Suite_Autostart"
+TASK_NAME = "Agent_Remote_Control_Autostart"
 MASTER_MUTEX_NAME = "Local\\AIWebSuite_MasterWatchdog"
 
 CREATE_NO_WINDOW = 0x08000000
@@ -300,7 +300,7 @@ def kill_pid_tree(pid: int) -> bool:
 def find_process_pids_by_match(pattern: str) -> list[int]:
     """Query Win32_Process CommandLine safely using PowerShell CIM."""
     ps_cmd = (
-        f"Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne {os.getpid()} -and "
+        f"Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne {os.getpid()} -and $_.Name -match '^(python|node)' -and "
         f"$_.CommandLine -match '{pattern}' }} | Select-Object -ExpandProperty ProcessId"
     )
     try:
