@@ -12,6 +12,7 @@
 """
 import argparse
 import base64
+import gzip
 import hashlib
 import hmac
 import http.cookies
@@ -34,6 +35,7 @@ from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
+SHARED_STATIC_DIR = APP_DIR.parent / "shared" / "static"
 LOG_FILE = APP_DIR / "server.log"
 PID_FILE = APP_DIR / "server.pid"
 META_FILE = APP_DIR / "sessions_meta.json"
@@ -58,6 +60,32 @@ LOGIN_MAX_FAILS = 8
 
 MAX_BODY_BYTES = 38 * 1024 * 1024
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+UPLOAD_RETENTION_DAYS = 14
+_LAST_UPLOAD_PRUNE = 0.0
+_UPLOAD_PRUNE_LOCK = threading.Lock()
+_WORKSPACE_ROOTS_LOCK = threading.Lock()
+_WORKSPACE_ROOTS_CACHE: dict = {"ts": 0.0, "roots": []}
+
+
+def _prune_old_uploads() -> None:
+    global _LAST_UPLOAD_PRUNE
+    now = time.time()
+    with _UPLOAD_PRUNE_LOCK:
+        if now - _LAST_UPLOAD_PRUNE < 3600:
+            return
+        _LAST_UPLOAD_PRUNE = now
+    cutoff = now - UPLOAD_RETENTION_DAYS * 86400
+    try:
+        for fp in UPLOADS_DIR.iterdir():
+            if not fp.is_file() or fp.name == ".gitkeep":
+                continue
+            try:
+                if fp.stat().st_mtime < cutoff:
+                    fp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def _decode_env_bytes(raw_bytes: bytes) -> str:
@@ -178,10 +206,17 @@ if not Path(DEFAULT_CWD).is_dir():
     DEFAULT_CWD = str(Path.home())
 
 MEDIA_EXT = {
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".heic", ".heif",
-    ".mp4", ".webm", ".mov", ".mp3", ".wav", ".m4a", ".flac", ".pdf",
-    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".md", ".csv", ".zip",
-    ".py", ".js", ".ts", ".json", ".html", ".htm", ".xml", ".css", ".log",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".avif", ".heic", ".heif",
+    ".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi",
+    ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".aac",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".rtf", ".odt", ".ods", ".odp",
+    ".txt", ".md", ".markdown", ".csv", ".tsv", ".log", ".json", ".jsonl",
+    ".yaml", ".yml", ".toml", ".ini", ".conf", ".cfg", ".xml", ".html", ".htm",
+    ".css", ".scss", ".less", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte",
+    ".py", ".pyw", ".java", ".c", ".cpp", ".cc", ".h", ".hpp", ".cs", ".go", ".rs", ".rb", ".php",
+    ".sh", ".bash", ".zsh", ".bat", ".cmd", ".ps1", ".sql", ".r", ".kt", ".swift", ".dart", ".lua",
+    ".ipynb", ".diff", ".patch",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz",
 }
 SENSITIVE_EXACT = {
     ".env", "auth.json", "credentials", ".credentials.json", "id_rsa", "id_ed25519",
@@ -190,6 +225,146 @@ SENSITIVE_EXACT = {
 }
 SENSITIVE_EXT = {".key", ".pem", ".p12", ".pfx"}
 DANGEROUS_ATTACH_EXT = {".html", ".htm", ".svg", ".xml", ".xhtml"}
+
+_SESSION_ALLOWED_FILES: dict[str, float] = {}
+_SESSION_FILES_LOCK = threading.Lock()
+
+
+def _normalize_local_path(raw_path: str, base_cwd: str = "") -> str:
+    s = (raw_path or "").strip().strip('"').strip("'")
+    if not s:
+        return ""
+    if s.lower().startswith("media:"):
+        s = s[6:].strip()
+    if s.lower().startswith("file:///"):
+        s = urllib.parse.unquote(s[8:])
+    elif s.lower().startswith("file://"):
+        s = urllib.parse.unquote(s[7:])
+    msys = re.fullmatch(r"/([A-Za-z])/(.*)", s.replace("\\", "/"))
+    if msys:
+        s = msys.group(1).upper() + ":/" + msys.group(2)
+    if base_cwd and not Path(s).is_absolute() and not re.match(r"^[A-Za-z]:[\\/]", s):
+        try:
+            s = str((Path(base_cwd) / s).resolve())
+        except Exception:
+            pass
+    return s
+
+
+def _is_system_blocked_path(fp: Path) -> bool:
+    parts = [p.lower() for p in fp.parts]
+    if os.name == "nt":
+        if len(parts) >= 2 and parts[1] in {"windows", "program files", "program files (x86)", "programdata", "$recycle.bin", "system volume information"}:
+            return True
+    else:
+        if len(parts) >= 2 and parts[1] in {"etc", "proc", "sys", "dev", "boot"}:
+            return True
+    return False
+
+
+def _user_common_dirs() -> list[str]:
+    home = Path.home()
+    out = []
+    for base in (home, home / "OneDrive"):
+        for sub in ("Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music"):
+            p = base / sub
+            if p.is_dir():
+                out.append(str(p))
+    for extra in (DEFAULT_CWD, str(Path.home() / "Projects")):
+        if Path(extra).is_dir():
+            out.append(extra)
+    return out
+
+
+def _register_session_file(raw_path: str, base_cwd: str = "") -> str | None:
+    norm = _normalize_local_path(raw_path, base_cwd=base_cwd)
+    if not norm:
+        return None
+    try:
+        fp = Path(norm).resolve()
+    except Exception:
+        return None
+    if _is_sensitive_path(fp):
+        return None
+    if fp.suffix.lower() not in MEDIA_EXT:
+        return None
+    key = os.path.normcase(str(fp))
+    with _SESSION_FILES_LOCK:
+        if len(_SESSION_ALLOWED_FILES) > 4000:
+            for old_k in list(_SESSION_ALLOWED_FILES.keys())[:2000]:
+                _SESSION_ALLOWED_FILES.pop(old_k, None)
+        _SESSION_ALLOWED_FILES[key] = time.time()
+    return str(fp)
+
+
+_DELIVER_TOOL_NAMES = {
+    "present_files", "present", "send_file", "write_file", "write", "edit_file",
+    "edit", "multi_edit", "create_file", "save_file", "notebook_edit", "patch", "apply_patch",
+}
+_READ_TOOL_NAMES = {"read_file", "read", "view_file", "open_file"}
+
+
+def _extract_files_from_tool_args(tool_name: str, raw_args, base_cwd: str = "", attach_only_deliver: bool = True) -> list[str]:
+    tlow = (tool_name or "").strip().lower()
+    is_deliver = tlow in _DELIVER_TOOL_NAMES
+    is_read = tlow in _READ_TOOL_NAMES
+    if not is_deliver and not is_read:
+        return []
+    args_obj = raw_args
+    if isinstance(raw_args, str):
+        try:
+            args_obj = json.loads(raw_args)
+        except Exception:
+            args_obj = None
+    cands: list[str] = []
+    if isinstance(args_obj, dict):
+        eff_cwd = _s(args_obj.get("cwd") or args_obj.get("workdir")) or base_cwd
+        for k in ("files", "paths"):
+            v = args_obj.get(k)
+            if isinstance(v, list):
+                for item in v:
+                    if isinstance(item, str):
+                        cands.append(item)
+                    elif isinstance(item, dict) and isinstance(item.get("path"), str):
+                        cands.append(item["path"])
+        for k in ("file_path", "path", "target_file", "output_path", "save_path", "destination", "notebook_path"):
+            v = args_obj.get(k)
+            if isinstance(v, str) and v.strip():
+                cands.append(v)
+        patch_txt = args_obj.get("patch") or args_obj.get("input")
+        if isinstance(patch_txt, str):
+            for pm in re.findall(r"^\*\*\*\s+(?:Update|Add)\s+File:\s*(.+)$", patch_txt, flags=re.M):
+                cands.append(pm.strip())
+    elif isinstance(raw_args, str) and tlow == "apply_patch":
+        eff_cwd = base_cwd
+        for pm in re.findall(r"^\*\*\*\s+(?:Update|Add)\s+File:\s*(.+)$", raw_args, flags=re.M):
+            cands.append(pm.strip())
+    else:
+        eff_cwd = base_cwd
+
+    out: list[str] = []
+    for c in cands:
+        reg = _register_session_file(c, base_cwd=eff_cwd)
+        if reg and (is_deliver or not attach_only_deliver) and reg not in out:
+            out.append(reg)
+    return out
+
+
+_TEXT_PATH_RE = re.compile(
+    r"(?:MEDIA:|@file:`?|file:///|[A-Za-z]:[\\/]|/[A-Za-z]/)[^\r\n`\"'<>|*?]+?\.[A-Za-z0-9]{1,10}",
+    re.IGNORECASE,
+)
+
+
+def _register_files_in_text(text: str, base_cwd: str = "") -> None:
+    if not text:
+        return
+    cleaned = re.sub(r"```[\s\S]*?```", "", text)
+    for m in _TEXT_PATH_RE.finditer(cleaned):
+        raw = m.group(0)
+        if raw.lower().startswith("@file:"):
+            raw = raw[6:].lstrip("`")
+        _register_session_file(raw, base_cwd=base_cwd)
 
 META_LOCK = threading.Lock()
 JOBS_LOCK = threading.Lock()
@@ -261,7 +436,13 @@ def _s(val) -> str:
 
 
 def sanitize_title(raw: str, limit: int = 80) -> str:
-    txt = re.sub(r"\s+", " ", (raw or "")).strip()
+    txt = (raw or "").strip()
+    m_file = re.search(r"\[用户附带了文件，请先读取该路径分析:\s*([^\]\r\n]+)\]", txt)
+    if m_file:
+        fname = Path(m_file.group(1).strip()).name or "附件文件"
+        rest = re.sub(r"\[用户附带了文件，请先读取该路径分析:[^\]\r\n]+\]", "", txt).strip()
+        txt = f"[文件] {fname}: {rest}" if rest else f"[文件] {fname}"
+    txt = re.sub(r"\s+", " ", txt).strip()
     return txt[:limit] if txt else ""
 
 
@@ -363,7 +544,6 @@ def _retire_local_backup(sid: str) -> None:
 
 # -------------------------------- 鉴权与状态
 
-
 def _persist_env_kv(key: str, value: str) -> None:
     env_file = APP_DIR / ".env"
     with _ENV_LOCK:
@@ -400,6 +580,7 @@ def _persist_env_kv(key: str, value: str) -> None:
             _ENV_CACHE["mtime_ns"] = None
             _ENV_CACHE["size"] = None
 
+
 def _ensure_env_password(user_key: str, pass_key: str, default_user: str) -> str:
     cur = (get_cfg_val(pass_key, "") or "").strip()
     if cur and cur != "changeme":
@@ -413,6 +594,7 @@ def _ensure_env_password(user_key: str, pass_key: str, default_user: str) -> str
     except Exception:
         pass
     return gen
+
 
 def load_auth_cfg() -> dict:
     sec = get_cfg_val("CODEX_WEB_SECRET", "").strip()
@@ -587,17 +769,27 @@ def _summarize_args(raw_args) -> str:
     return ""
 
 
-def _parse_rollout_jsonl(fp: Path) -> tuple[dict, list[dict]]:
+def _parse_rollout_jsonl(fp: Path, include_messages: bool = True) -> tuple[dict, list[dict]]:
     try:
         st = fp.stat()
     except OSError:
-        return {"cwd": "", "model": "", "title": "", "last_ts": 0.0}, []
+        return {"cwd": "", "model": "", "title": "", "last_ts": 0.0, "_msg_count": 0}, []
 
     cache_key = str(fp)
     with CACHE_LOCK:
         cached = ROLLOUT_CACHE.get(cache_key)
         if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            return dict(cached[2]), [dict(m) for m in cached[3]]
+            ROLLOUT_CACHE.pop(cache_key, None)
+            ROLLOUT_CACHE[cache_key] = cached
+            c_info = dict(cached[2])
+            c_info["_msg_count"] = len(cached[3])
+            if not include_messages:
+                return c_info, []
+            raw_msgs = cached[3]
+        else:
+            raw_msgs = None
+    if raw_msgs is not None:
+        return c_info, [dict(m) for m in raw_msgs]
 
     info: dict = {"cwd": "", "model": "", "title": "", "last_ts": st.st_mtime}
     msgs: list[dict] = []
@@ -694,6 +886,7 @@ def _parse_rollout_jsonl(fp: Path) -> tuple[dict, list[dict]]:
                 }
                 if role == "assistant":
                     _attach_pending_reasoning(item)
+                _register_files_in_text(txt, base_cwd=info.get("cwd") or "")
                 msgs.append(item)
             elif ptype == "reasoning":
                 summary = payload.get("summary") or []
@@ -708,11 +901,15 @@ def _parse_rollout_jsonl(fp: Path) -> tuple[dict, list[dict]]:
                 cid = _s(payload.get("call_id") or "")
                 if cid:
                     call_name_by_id[cid] = tname
-                arg_sum = _summarize_args(payload.get("arguments") or payload.get("input"))
+                raw_tool_inp = payload.get("arguments") or payload.get("input")
+                tfiles = _extract_files_from_tool_args(tname, raw_tool_inp, base_cwd=info.get("cwd") or "")
+                arg_sum = _summarize_args(raw_tool_inp)
                 tc = {"name": tname}
                 if arg_sum:
                     tc["summary"] = arg_sum
                 item = {"role": "assistant", "content": "", "tool_calls": [tc], "timestamp": ts}
+                if tfiles:
+                    item["files"] = tfiles
                 _attach_pending_reasoning(item)
                 msgs.append(item)
             elif ptype == "local_shell_call":
@@ -764,6 +961,7 @@ def _parse_rollout_jsonl(fp: Path) -> tuple[dict, list[dict]]:
                 if txt and not _is_dual_stream_dup("user", txt, ts, "event_msg"):
                     if not info["title"]:
                         info["title"] = sanitize_title(txt)
+                    _register_files_in_text(txt, base_cwd=info.get("cwd") or "")
                     msgs.append({
                         "role": "user",
                         "content": txt,
@@ -775,6 +973,7 @@ def _parse_rollout_jsonl(fp: Path) -> tuple[dict, list[dict]]:
             elif pt == "agent_message":
                 txt = _s(payload.get("message")).strip()
                 if txt and not _is_dual_stream_dup("assistant", txt, ts, "event_msg"):
+                    _register_files_in_text(txt, base_cwd=info.get("cwd") or "")
                     item = {
                         "role": "assistant",
                         "content": txt,
@@ -803,10 +1002,14 @@ def _parse_rollout_jsonl(fp: Path) -> tuple[dict, list[dict]]:
         m["id"] = idx
         clean_msgs.append(m)
 
+    info["_msg_count"] = len(clean_msgs)
     with CACHE_LOCK:
         if len(ROLLOUT_CACHE) > 800:
-            ROLLOUT_CACHE.clear()
+            for old_k in list(ROLLOUT_CACHE.keys())[:400]:
+                ROLLOUT_CACHE.pop(old_k, None)
         ROLLOUT_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, dict(info), [dict(m) for m in clean_msgs])
+    if not include_messages:
+        return dict(info), []
     return dict(info), [dict(m) for m in clean_msgs]
 
 
@@ -845,15 +1048,16 @@ def list_all_sessions() -> list[dict]:
         rp = _s(t.get("rollout_path"))
         fp = Path(rp) if rp and Path(rp).is_file() else rollouts.get(sid)
         m = meta_map.get(sid) or {}
-        r_info, r_msgs = _parse_rollout_jsonl(fp) if (fp and fp.is_file()) else ({}, [])
+        r_info, _ = _parse_rollout_jsonl(fp, include_messages=False) if (fp and fp.is_file()) else ({}, [])
+        r_cnt = int(r_info.get("_msg_count") or 0)
         local_msgs = _parse_local_backup(sid)
-        if r_msgs and local_msgs:
+        if r_cnt and local_msgs:
             with JOBS_LOCK:
                 is_running = sid in SESSION_JOB
-            if not is_running and len(r_msgs) >= len(local_msgs):
+            if not is_running and r_cnt >= len(local_msgs):
                 _retire_local_backup(sid)
                 local_msgs = []
-        msg_cnt = len(r_msgs) if r_msgs else len(local_msgs)
+        msg_cnt = r_cnt if r_cnt else len(local_msgs)
         if not msg_cnt and not t and not m.get("created_at"):
             continue
         title = _s(m.get("title") or t.get("title") or t.get("first_user_message") or r_info.get("title") or f"Codex 会话 {sid[:8]}")
@@ -1001,7 +1205,31 @@ def list_workspaces() -> list[dict]:
 
 
 def _allowed_workspace_roots() -> list[Path]:
-    roots: list[Path] = [UPLOADS_DIR.resolve()]
+    now = time.time()
+    with _WORKSPACE_ROOTS_LOCK:
+        if now - _WORKSPACE_ROOTS_CACHE["ts"] < 20.0 and _WORKSPACE_ROOTS_CACHE["roots"]:
+            roots = list(_WORKSPACE_ROOTS_CACHE["roots"])
+        else:
+            roots = []
+    if roots:
+        seen = {os.path.normcase(str(r)) for r in roots}
+        with JOBS_LOCK:
+            for j in JOBS.values():
+                p = (j.get("cwd") or "").strip()
+                if not p:
+                    continue
+                try:
+                    rp = Path(p).resolve()
+                    if rp.is_dir():
+                        k = os.path.normcase(str(rp))
+                        if k not in seen:
+                            seen.add(k)
+                            roots.append(rp)
+                except Exception:
+                    pass
+        return roots
+
+    roots = [UPLOADS_DIR.resolve()]
     seen = {os.path.normcase(str(roots[0]))}
 
     def add_root(p: str):
@@ -1020,8 +1248,13 @@ def _allowed_workspace_roots() -> list[Path]:
             pass
 
     add_root(DEFAULT_CWD)
+    for extra_dir in _user_common_dirs():
+        add_root(extra_dir)
     for w in list_workspaces():
         add_root(w["path"] if isinstance(w, dict) else w)
+    with _WORKSPACE_ROOTS_LOCK:
+        _WORKSPACE_ROOTS_CACHE["ts"] = now
+        _WORKSPACE_ROOTS_CACHE["roots"] = list(roots)
     with JOBS_LOCK:
         for j in JOBS.values():
             add_root(j.get("cwd") or "")
@@ -1029,6 +1262,8 @@ def _allowed_workspace_roots() -> list[Path]:
 
 
 def _is_sensitive_path(fp: Path) -> bool:
+    if _is_system_blocked_path(fp):
+        return True
     name_low = fp.name.lower()
     if name_low in SENSITIVE_EXACT or name_low.startswith(".env"):
         return True
@@ -1479,6 +1714,34 @@ class _PayloadTooLarge(Exception):
     pass
 
 
+def _accepts_gzip(headers) -> bool:
+    ae = (headers.get("Accept-Encoding") or "").lower()
+    if "gzip" not in ae:
+        return False
+    for part in ae.split(","):
+        p = part.strip()
+        if p == "gzip" or p.startswith("gzip;"):
+            norm = p.replace(" ", "")
+            if ";q=0" in norm and ";q=0." not in norm:
+                return False
+            return True
+    return False
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    raw = (if_none_match or "").strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    target = etag[2:] if etag.startswith("W/") else etag
+    for part in raw.split(","):
+        tok = part.strip()
+        if tok == etag or (tok.startswith("W/") and tok[2:] == target) or tok == target:
+            return True
+    return False
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "CodexWebRemote/1.1"
@@ -1492,6 +1755,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         pass
+
+    def log_error(self, fmt, *args):
+        if "Request timed out:" in fmt and args and isinstance(args[0], TimeoutError):
+            return
+        super().log_error(fmt, *args)
 
     def _client_ip(self) -> str:
         peer = self.client_address[0] if self.client_address else "unknown"
@@ -1512,15 +1780,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return attrs
 
     def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None, cache_control: str = "no-store"):
+        extra_dict = dict(extra or {})
+        extra_keys_lower = {k.lower() for k in extra_dict}
+        if code == 304:
+            self.send_response(304)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "same-origin")
+            self.send_header("Cache-Control", cache_control)
+            for k, v in extra_dict.items():
+                self.send_header(k, v)
+            self.end_headers()
+            return
+        compressible = ctype.lower().startswith((
+            "application/json", "application/javascript",
+            "application/manifest+json", "text/", "image/svg+xml",
+        ))
+        use_gzip = (
+            code == 200
+            and not getattr(self, "_head", False)
+            and compressible
+            and len(body) >= 1024
+            and "content-encoding" not in extra_keys_lower
+            and _accepts_gzip(self.headers)
+        )
+        if use_gzip:
+            body = gzip.compress(body, compresslevel=5)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        if compressible and "vary" not in extra_keys_lower:
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Cache-Control", cache_control)
-        if extra:
-            for k, v in extra.items():
-                self.send_header(k, v)
+        for k, v in extra_dict.items():
+            self.send_header(k, v)
         if getattr(self, "command", "") == "POST" and not getattr(self, "_body_consumed", False):
             try:
                 cl = int(self.headers.get("Content-Length") or "0")
@@ -1589,7 +1885,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._body_consumed = True
             return {}
         try:
-            raw = self.rfile.read(n)
+            extended_timeout = n > 1_000_000
+            if extended_timeout:
+                try:
+                    self.connection.settimeout(120.0)
+                except Exception:
+                    pass
+            try:
+                raw = self.rfile.read(n)
+            finally:
+                if extended_timeout:
+                    try:
+                        self.connection.settimeout(30.0)
+                    except Exception:
+                        pass
             self._body_consumed = True
             return json.loads(raw.decode("utf-8"))
         except Exception:
@@ -1671,6 +1980,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(404, {"error": "非法路径"})
         fp = STATIC_DIR / name
         if not fp.is_file():
+            fp = SHARED_STATIC_DIR / name
+        if not fp.is_file():
             return self._json(404, {"error": "文件不存在"})
         ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
         ctype = {
@@ -1687,7 +1998,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             cc = "public, max-age=86400"
         else:
             cc = "no-cache"
-        self._send(200, fp.read_bytes(), ctype, cache_control=cc)
+        st = fp.stat()
+        etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        if _etag_matches(self.headers.get("If-None-Match") or "", etag):
+            return self._send(304, b"", ctype, extra={"ETag": etag}, cache_control=cc)
+        self._send(200, fp.read_bytes(), ctype, extra={"ETag": etag}, cache_control=cc)
 
     def _login(self):
         if not self._origin_ok():
@@ -1877,11 +2192,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         STREAM_SUBS.pop(sid, None)
 
     def _api_file(self, raw_path: str, download: str = ""):
-        raw_path = (raw_path or "").strip()
+        raw_path = _normalize_local_path(raw_path)
         if not raw_path:
             return self._json(400, {"error": "缺少文件路径"})
-        if raw_path.lower().startswith("file:///"):
-            raw_path = urllib.parse.unquote(raw_path[8:])
         try:
             fp = Path(raw_path).resolve()
             if not fp.is_file():
@@ -1896,14 +2209,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except ValueError:
                 pass
             if not is_upload:
-                in_allowed_ws = False
-                for root in _allowed_workspace_roots():
-                    try:
-                        fp.relative_to(root)
-                        in_allowed_ws = True
-                        break
-                    except ValueError:
-                        continue
+                key = os.path.normcase(str(fp))
+                with _SESSION_FILES_LOCK:
+                    in_session_files = key in _SESSION_ALLOWED_FILES
+                in_allowed_ws = in_session_files
+                if not in_allowed_ws:
+                    for root in _allowed_workspace_roots():
+                        try:
+                            fp.relative_to(root)
+                            in_allowed_ws = True
+                            break
+                        except ValueError:
+                            continue
                 if not in_allowed_ws:
                     return self._json(403, {"error": "不允许访问工作区之外的文件"})
                 if fp.suffix.lower() not in MEDIA_EXT:
@@ -1921,9 +2238,47 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ".pdf": "application/pdf",
             ".txt": "text/plain; charset=utf-8",
             ".md": "text/markdown; charset=utf-8",
+            ".markdown": "text/markdown; charset=utf-8",
             ".csv": "text/csv; charset=utf-8",
+            ".tsv": "text/tab-separated-values; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".jsonl": "application/x-ndjson; charset=utf-8",
+            ".ipynb": "application/json; charset=utf-8",
+            ".py": "text/plain; charset=utf-8",
+            ".pyw": "text/plain; charset=utf-8",
+            ".js": "text/javascript; charset=utf-8",
+            ".mjs": "text/javascript; charset=utf-8",
+            ".cjs": "text/javascript; charset=utf-8",
+            ".jsx": "text/plain; charset=utf-8",
+            ".ts": "text/plain; charset=utf-8",
+            ".tsx": "text/plain; charset=utf-8",
+            ".vue": "text/plain; charset=utf-8",
+            ".svelte": "text/plain; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".scss": "text/plain; charset=utf-8",
+            ".less": "text/plain; charset=utf-8",
+            ".log": "text/plain; charset=utf-8",
+            ".yaml": "text/plain; charset=utf-8",
+            ".yml": "text/plain; charset=utf-8",
+            ".sh": "text/plain; charset=utf-8",
+            ".bash": "text/plain; charset=utf-8",
+            ".zsh": "text/plain; charset=utf-8",
+            ".bat": "text/plain; charset=utf-8",
+            ".cmd": "text/plain; charset=utf-8",
+            ".ps1": "text/plain; charset=utf-8",
+            ".ini": "text/plain; charset=utf-8",
+            ".conf": "text/plain; charset=utf-8",
+            ".cfg": "text/plain; charset=utf-8",
+            ".toml": "text/plain; charset=utf-8",
+            ".sql": "text/plain; charset=utf-8",
             ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-            ".gif": "image/gif", ".webp": "image/webp", ".zip": "application/zip",
+            ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+            ".ico": "image/x-icon", ".avif": "image/avif",
+            ".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm",
+            ".mov": "video/quicktime", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
+            ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+            ".flac": "audio/flac", ".ogg": "audio/ogg", ".opus": "audio/opus", ".aac": "audio/aac",
+            ".zip": "application/zip",
             ".svg": "image/svg+xml", ".html": "text/html; charset=utf-8",
             ".htm": "text/html; charset=utf-8", ".xml": "application/xml; charset=utf-8",
         }
@@ -1933,28 +2288,62 @@ class Handler(http.server.BaseHTTPRequestHandler):
         disp = "attachment" if (force_attach or (download or "").strip() in ("1", "true", "yes")) else "inline"
         clean_stem = re.sub(r"[^A-Za-z0-9_.-]", "", fp.stem)[:30] or "document"
         safe_ascii = clean_stem + ext_low
-        self.send_response(200)
+
+        range_hdr = (self.headers.get("Range") or "").strip()
+        start = 0
+        end = fsize - 1
+        is_partial = False
+        if range_hdr and fsize > 0:
+            rm = re.fullmatch(r"bytes=(\d*)-(\d*)", range_hdr)
+            if rm and (rm.group(1) or rm.group(2)):
+                s_str, e_str = rm.group(1), rm.group(2)
+                if s_str and e_str:
+                    start, end = int(s_str), min(int(e_str), fsize - 1)
+                elif s_str:
+                    start, end = int(s_str), fsize - 1
+                else:
+                    suffix_len = int(e_str)
+                    start = max(0, fsize - suffix_len)
+                    end = fsize - 1
+                if start > end or start >= fsize:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{fsize}")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    return
+                is_partial = True
+
+        send_len = (end - start + 1) if fsize > 0 else 0
+        self.send_response(206 if is_partial else 200)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(fsize))
+        self.send_header("Content-Length", str(send_len))
+        self.send_header("Accept-Ranges", "bytes")
+        if is_partial:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{fsize}")
         self.send_header("X-Content-Type-Options", "nosniff")
         if force_attach:
             self.send_header("Content-Security-Policy", "sandbox")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Disposition", f'{disp}; filename="{safe_ascii}"; filename*=UTF-8\'\'{urllib.parse.quote(fp.name)}')
         self.end_headers()
-        if getattr(self, "_head", False):
+        if getattr(self, "_head", False) or send_len == 0:
             return
         try:
             with open(fp, "rb") as f:
-                while True:
-                    chunk = f.read(64 * 1024)
+                if start > 0:
+                    f.seek(start)
+                remaining = send_len
+                while remaining > 0:
+                    chunk = f.read(min(64 * 1024, remaining))
                     if not chunk:
                         break
                     self.wfile.write(chunk)
+                    remaining -= len(chunk)
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
     def _api_upload(self, body: dict):
+        _prune_old_uploads()
         orig_filename = _s(body.get("filename") or body.get("name")).strip() or "upload.bin"
         data_str = _s(body.get("data"))
         if not data_str:
@@ -2073,12 +2462,40 @@ def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
-        r = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-            capture_output=True, text=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        return str(pid) in r.stdout
+        import csv
+        import io
+        try:
+            r = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            matched_python = False
+            for row in csv.reader(io.StringIO(r.stdout or "")):
+                if len(row) >= 2 and row[1].strip() == str(pid):
+                    if row[0].strip().lower().startswith("python"):
+                        matched_python = True
+                    break
+            if not matched_python:
+                return False
+            ps = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-Command",
+                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine",
+                ],
+                capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            cmdline = (ps.stdout or "").strip().lower()
+            if not cmdline or "server.py" not in cmdline:
+                return False
+            if "remote-control" in cmdline and APP_DIR.name.lower() not in cmdline:
+                return False
+            return True
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -2120,7 +2537,7 @@ def main():
     PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
     try:
         srv = ThreadingHTTPServer((BIND, args.port), Handler)
-        log(f"codex-remote-control started on http://{BIND}:{args.port} (cli={CODEX_CMD})")
+        log(f"codex-web-remote started on http://{BIND}:{args.port} (cli={CODEX_CMD})")
         srv.serve_forever()
     except KeyboardInterrupt:
         pass

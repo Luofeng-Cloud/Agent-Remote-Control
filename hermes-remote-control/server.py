@@ -11,6 +11,7 @@
 """
 import base64
 import contextlib
+import gzip
 import hashlib
 import hmac
 import http.cookies
@@ -18,6 +19,7 @@ import http.server
 import json
 import mimetypes
 import os
+import queue
 import re
 import secrets
 import socketserver
@@ -31,6 +33,7 @@ from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
+SHARED_STATIC_DIR = APP_DIR.parent / "shared" / "static"
 LOG_FILE = APP_DIR / "server.log"
 PID_FILE = APP_DIR / "server.pid"
 UPLOADS_DIR = APP_DIR / "uploads"
@@ -193,10 +196,17 @@ UPLOAD_RETENTION_DAYS = 7
 
 # 可通过 /api/file 预览的媒体扩展名（防止任意文件泄露）
 MEDIA_EXT = {
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".heic", ".heif",
-    ".mp4", ".webm", ".mov", ".mp3", ".wav", ".m4a", ".flac", ".pdf",
-    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".md", ".csv", ".zip",
-    ".html", ".htm", ".xml",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".avif", ".heic", ".heif",
+    ".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi",
+    ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".aac",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".rtf", ".odt", ".ods", ".odp",
+    ".txt", ".md", ".markdown", ".csv", ".tsv", ".log", ".json", ".jsonl",
+    ".yaml", ".yml", ".toml", ".ini", ".conf", ".cfg", ".xml", ".html", ".htm",
+    ".css", ".scss", ".less", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte",
+    ".py", ".pyw", ".java", ".c", ".cpp", ".cc", ".h", ".hpp", ".cs", ".go", ".rs", ".rb", ".php",
+    ".sh", ".bash", ".zsh", ".bat", ".cmd", ".ps1", ".sql", ".r", ".kt", ".swift", ".dart", ".lua",
+    ".ipynb", ".diff", ".patch",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz",
 }
 FORCE_DOWNLOAD_EXT = {".html", ".htm", ".svg", ".xml", ".xhtml"}
 # 绝不允许下载的敏感文件名
@@ -205,6 +215,9 @@ SENSITIVE_NAME = {
     "id_rsa", "id_ed25519", "desktop-api.json", "agent-gateway.json",
     "server.log", "watchdog.log", "server.pid", "watchdog.pid",
 }
+
+_SESSION_ALLOWED_FILES: dict[str, float] = {}
+_SESSION_FILES_LOCK = threading.Lock()
 
 JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
@@ -517,7 +530,6 @@ def _prune_old_uploads() -> None:
         pass
 
 
-
 def _persist_env_kv(key: str, value: str) -> None:
     env_file = APP_DIR / ".env"
     with _ENV_LOCK:
@@ -554,6 +566,7 @@ def _persist_env_kv(key: str, value: str) -> None:
             _ENV_CACHE["mtime_ns"] = None
             _ENV_CACHE["size"] = None
 
+
 def _ensure_env_password(user_key: str, pass_key: str, default_user: str) -> str:
     env = get_env_map()
     cur = (env.get(pass_key) or os.environ.get(pass_key) or "").strip()
@@ -568,6 +581,7 @@ def _ensure_env_password(user_key: str, pass_key: str, default_user: str) -> str
     except Exception:
         pass
     return gen
+
 
 def load_basic_auth_cfg() -> dict:
     """从 config.yaml 与 .env 读取登录配置（config.yaml 缺失或不可读时不阻断 .env 加载）。"""
@@ -597,7 +611,7 @@ def load_basic_auth_cfg() -> dict:
     if env_secret and env_secret != _HARDCODED_FALLBACK_SECRET:
         cfg["secret"] = env_secret
 
-    if not cfg["password"] and not cfg["password_hash"]:
+    if (not cfg["password"] or cfg["password"] == "changeme") and not cfg["password_hash"]:
         cfg["password"] = _ensure_env_password("HERMES_WEB_USER", "HERMES_WEB_PASSWORD", "hermes")
     if not cfg["secret"] or cfg["secret"] == _HARDCODED_FALLBACK_SECRET:
         cfg["secret"] = _ensure_env_secret("HERMES_WEB_SECRET")
@@ -681,6 +695,52 @@ def _is_broad_root(p: Path) -> bool:
     return False
 
 
+def _normalize_local_path(raw_path: str, base_cwd: str = "") -> str:
+    s = (raw_path or "").strip().strip('"').strip("'")
+    if not s:
+        return ""
+    if s.lower().startswith("media:"):
+        s = s[6:].strip()
+    if s.lower().startswith("file:///"):
+        s = urllib.parse.unquote(s[8:])
+    elif s.lower().startswith("file://"):
+        s = urllib.parse.unquote(s[7:])
+    msys = re.fullmatch(r"/([A-Za-z])/(.*)", s.replace("\\", "/"))
+    if msys:
+        s = msys.group(1).upper() + ":/" + msys.group(2)
+    if base_cwd and not Path(s).is_absolute() and not re.match(r"^[A-Za-z]:[\\/]", s):
+        try:
+            s = str((Path(base_cwd) / s).resolve())
+        except Exception:
+            pass
+    return s
+
+
+def _is_system_blocked_path(fp: Path) -> bool:
+    parts = [p.lower() for p in fp.parts]
+    if os.name == "nt":
+        if len(parts) >= 2 and parts[1] in {"windows", "program files", "program files (x86)", "programdata", "$recycle.bin", "system volume information"}:
+            return True
+    else:
+        if len(parts) >= 2 and parts[1] in {"etc", "proc", "sys", "dev", "boot"}:
+            return True
+    return False
+
+
+def _user_common_dirs() -> list[str]:
+    home = Path.home()
+    out = []
+    for base in (home, home / "OneDrive"):
+        for sub in ("Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music"):
+            p = base / sub
+            if p.is_dir():
+                out.append(str(p))
+    for extra in (str(Path.home() / "Projects"),):
+        if Path(extra).is_dir():
+            out.append(extra)
+    return out
+
+
 def _allowed_file_roots() -> list[Path]:
     """返回允许 /api/file 预览读取的白名单根目录（排除用户主目录/HERMES_HOME/盘符根目录）。"""
     roots: list[Path] = [UPLOADS_DIR.resolve()]
@@ -691,7 +751,7 @@ def _allowed_file_roots() -> list[Path]:
         str(HERMES_HOME / "audio_cache"),
         str(HERMES_HOME / "scratch"),
         str(HERMES_HOME / "workspace"),
-    ]
+    ] + _user_common_dirs()
     default_cwd = (os.environ.get("DEFAULT_CWD") or "").strip()
     if default_cwd:
         candidates.append(default_cwd)
@@ -724,6 +784,8 @@ def _allowed_file_roots() -> list[Path]:
 
 
 def _is_sensitive_path(fp: Path) -> bool:
+    if _is_system_blocked_path(fp):
+        return True
     name = fp.name.lower()
     if name in SENSITIVE_NAME or name.startswith(".env"):
         return True
@@ -733,9 +795,100 @@ def _is_sensitive_path(fp: Path) -> bool:
         return True
     if "credentials" in name:
         return True
-    if any(part.lower() in {".git", ".ssh"} for part in fp.parts):
+    if any(part.lower() in {".git", ".ssh", ".gnupg", ".aws"} for part in fp.parts):
         return True
     return False
+
+
+def _register_session_file(raw_path: str, base_cwd: str = "") -> str | None:
+    norm = _normalize_local_path(raw_path, base_cwd=base_cwd)
+    if not norm:
+        return None
+    try:
+        fp = Path(norm).resolve()
+    except Exception:
+        return None
+    if _is_sensitive_path(fp):
+        return None
+    if fp.suffix.lower() not in MEDIA_EXT:
+        return None
+    key = os.path.normcase(str(fp))
+    with _SESSION_FILES_LOCK:
+        if len(_SESSION_ALLOWED_FILES) > 4000:
+            for old_k in list(_SESSION_ALLOWED_FILES.keys())[:2000]:
+                _SESSION_ALLOWED_FILES.pop(old_k, None)
+        _SESSION_ALLOWED_FILES[key] = time.time()
+    return str(fp)
+
+
+_DELIVER_TOOL_NAMES = {
+    "present_files", "present", "send_file", "write_file", "write", "edit_file",
+    "edit", "multi_edit", "create_file", "save_file", "notebook_edit", "patch", "apply_patch",
+}
+_READ_TOOL_NAMES = {"read_file", "read", "view_file", "open_file"}
+
+
+def _extract_files_from_tool_args(tool_name: str, raw_args, base_cwd: str = "", attach_only_deliver: bool = True) -> list[str]:
+    tlow = (tool_name or "").strip().lower()
+    is_deliver = tlow in _DELIVER_TOOL_NAMES
+    is_read = tlow in _READ_TOOL_NAMES
+    if not is_deliver and not is_read:
+        return []
+    args_obj = raw_args
+    if isinstance(raw_args, str):
+        try:
+            args_obj = json.loads(raw_args)
+        except Exception:
+            args_obj = None
+    cands: list[str] = []
+    if isinstance(args_obj, dict):
+        eff_cwd = _s(args_obj.get("cwd") or args_obj.get("workdir")) or base_cwd
+        for k in ("files", "paths"):
+            v = args_obj.get(k)
+            if isinstance(v, list):
+                for item in v:
+                    if isinstance(item, str):
+                        cands.append(item)
+                    elif isinstance(item, dict) and isinstance(item.get("path"), str):
+                        cands.append(item["path"])
+        for k in ("file_path", "path", "target_file", "output_path", "save_path", "destination", "notebook_path"):
+            v = args_obj.get(k)
+            if isinstance(v, str) and v.strip():
+                cands.append(v)
+        patch_txt = args_obj.get("patch") or args_obj.get("input")
+        if isinstance(patch_txt, str):
+            for pm in re.findall(r"^\*\*\*\s+(?:Update|Add)\s+File:\s*(.+)$", patch_txt, flags=re.M):
+                cands.append(pm.strip())
+    elif isinstance(raw_args, str) and tlow == "apply_patch":
+        eff_cwd = base_cwd
+        for pm in re.findall(r"^\*\*\*\s+(?:Update|Add)\s+File:\s*(.+)$", raw_args, flags=re.M):
+            cands.append(pm.strip())
+    else:
+        eff_cwd = base_cwd
+
+    out: list[str] = []
+    for c in cands:
+        reg = _register_session_file(c, base_cwd=eff_cwd)
+        if reg and (is_deliver or not attach_only_deliver) and reg not in out:
+            out.append(reg)
+    return out
+
+
+_TEXT_PATH_RE = re.compile(
+    r"(?:MEDIA:|@file:`?|file:///|[A-Za-z]:[\\/]|/[A-Za-z]/)[^\r\n`\"'<>|*?]+?\.[A-Za-z0-9]{1,10}",
+    re.IGNORECASE,
+)
+
+
+def _register_files_in_text(text: str, base_cwd: str = "") -> None:
+    if not text:
+        return
+    cleaned = re.sub(r"```[\s\S]*?```", "", text)
+    for m in _TEXT_PATH_RE.finditer(cleaned):
+        raw = m.group(0)
+        if raw.lower().startswith("@file:"):
+            raw = raw[6:].lstrip("`")
+        _register_session_file(raw, base_cwd=base_cwd)
 
 
 def sanitize_session_title(raw_text: str) -> str:
@@ -761,31 +914,42 @@ def sanitize_session_title(raw_text: str) -> str:
     return s[:40].replace("\n", " ")
 
 
-def row_to_msg(r, full=False) -> dict:
+def row_to_msg(r, full=False, base_cwd: str = "") -> dict:
     content = r["content"] or ""
     truncated = False
     if not full and len(content) > 12000:
         content = content[:12000]
         truncated = True
+    if (r["role"] or "") != "tool" and r["content"]:
+        _register_files_in_text(r["content"], base_cwd=base_cwd)
     tool_calls = None
+    extracted_files: list[str] = []
     if r["tool_calls"]:
         try:
             raw = json.loads(r["tool_calls"])
             tool_calls = []
             for tc in raw:
                 fn = tc.get("function") or {}
-                tool_calls.append({"name": fn.get("name") or tc.get("name") or "?",
-                                   "arguments": (fn.get("arguments") or "")[:600]})
+                tname = fn.get("name") or tc.get("name") or "?"
+                targs = fn.get("arguments") or ""
+                for fpath in _extract_files_from_tool_args(tname, targs, base_cwd=base_cwd):
+                    if fpath not in extracted_files:
+                        extracted_files.append(fpath)
+                tool_calls.append({"name": tname,
+                                   "arguments": targs[:600]})
         except Exception:
             tool_calls = None
     reasoning = (r["reasoning"] or r["reasoning_content"] or "").strip()
-    return {
+    out = {
         "id": r["id"], "role": r["role"], "content": content,
         "reasoning": reasoning or None,
         "tool_name": r["tool_name"], "tool_calls": tool_calls,
         "timestamp": r["timestamp"], "display_kind": r["display_kind"],
         "truncated": truncated,
     }
+    if extracted_files:
+        out["files"] = extracted_files
+    return out
 
 
 # ---------------------------------------------------------------- 任务执行
@@ -830,6 +994,27 @@ def _discover_new_session_id(before_ids, t0, expect_text=None):
     except Exception:
         pass
     return None
+
+
+SSE_LOCK = threading.Lock()
+STREAM_SUBS: dict[str, list[queue.Queue]] = {}
+
+
+def _notify_session(sid: str | None, event: str = "job", payload: dict | None = None) -> None:
+    if not sid:
+        return
+    item = (event, payload or {})
+    with SSE_LOCK:
+        subs = list(STREAM_SUBS.get(sid) or ())
+    for q_sub in subs:
+        try:
+            q_sub.put_nowait(item)
+        except queue.Full:
+            try:
+                q_sub.get_nowait()
+                q_sub.put_nowait(item)
+            except Exception:
+                pass
 
 
 def _kill_proc_tree(proc) -> None:
@@ -919,6 +1104,7 @@ def run_turn(session_id, text, job_id, discover_new=False, model=None, effort=No
                             if cur is not None:
                                 cur["session_id"] = sid
                             SESSION_JOB.setdefault(sid, job_id)
+                        _notify_session(sid, "job", {"id": job_id, "session_id": sid, "status": "running"})
                         break
                 time.sleep(0.7)
 
@@ -977,6 +1163,8 @@ def run_turn(session_id, text, job_id, discover_new=False, model=None, effort=No
                 JOBS[job_id]["error"] = f"执行失败：{exc}"
         log(f"job {job_id} fail: {exc}")
     finally:
+        final_snap = None
+        notify_sid = session_id
         with JOBS_LOCK:
             job = JOBS.get(job_id)
             key = session_id
@@ -984,8 +1172,17 @@ def run_turn(session_id, text, job_id, discover_new=False, model=None, effort=No
                 job["ended_at"] = time.time()
                 job["proc"] = None
                 key = job.get("session_id") or session_id
+                notify_sid = key
+                final_snap = {
+                    "id": job["id"],
+                    "session_id": key,
+                    "status": job["status"],
+                    "error": job.get("error"),
+                    "aborted": bool(job.get("aborted")),
+                }
             if key and SESSION_JOB.get(key) == job_id:
                 SESSION_JOB.pop(key, None)
+        _notify_session(notify_sid, "job", final_snap)
         _pump_queue()
 
 
@@ -1009,6 +1206,7 @@ def start_job(session_id, text, discover_new=False, model=None, effort=None, ima
             return {"job_id": job_id, "queued": True}
         if session_id:
             SESSION_JOB[session_id] = job_id
+    _notify_session(session_id, "job", {"id": job_id, "session_id": session_id, "status": "running"})
     _start_job_thread(job)
     return {"job_id": job_id}
 
@@ -1071,6 +1269,34 @@ def _pump_queue():
 
 # ---------------------------------------------------------------- HTTP
 
+def _accepts_gzip(headers) -> bool:
+    ae = (headers.get("Accept-Encoding") or "").lower()
+    if "gzip" not in ae:
+        return False
+    for part in ae.split(","):
+        p = part.strip()
+        if p == "gzip" or p.startswith("gzip;"):
+            norm = p.replace(" ", "")
+            if ";q=0" in norm and ";q=0." not in norm:
+                return False
+            return True
+    return False
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    raw = (if_none_match or "").strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    target = etag[2:] if etag.startswith("W/") else etag
+    for part in raw.split(","):
+        tok = part.strip()
+        if tok == etag or (tok.startswith("W/") and tok[2:] == target) or tok == target:
+            return True
+    return False
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "HermesWeb/1.0"
@@ -1084,23 +1310,59 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         msg = fmt % args
-        if "/api/health" in msg and " 200 " in msg:
+        if re.search(r'"\s+(200|206|304)\s+', msg):
             return
         log(f"{self.address_string()} {msg}")
 
+    def log_error(self, fmt, *args):
+        if "Request timed out:" in fmt and args and isinstance(args[0], TimeoutError):
+            return
+        super().log_error(fmt, *args)
+
     def _send(self, code, body: bytes, ctype="application/json; charset=utf-8",
               extra=None):
+        extra_dict = dict(extra or {})
+        extra_keys_lower = {k.lower() for k in extra_dict}
+        if code == 304:
+            self.send_response(304)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "same-origin")
+            if "cache-control" not in extra_keys_lower:
+                self.send_header("Cache-Control", "no-cache")
+            if getattr(self, "close_connection", False) and "connection" not in extra_keys_lower:
+                self.send_header("Connection", "close")
+            for k, v in extra_dict.items():
+                self.send_header(k, v)
+            self.end_headers()
+            return
+        compressible = ctype.lower().startswith((
+            "application/json", "application/javascript",
+            "application/manifest+json", "text/", "image/svg+xml",
+        ))
+        use_gzip = (
+            code == 200
+            and not getattr(self, "_head", False)
+            and compressible
+            and len(body) >= 1024
+            and "content-encoding" not in extra_keys_lower
+            and _accepts_gzip(self.headers)
+        )
+        if use_gzip:
+            body = gzip.compress(body, compresslevel=5)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        if compressible and "vary" not in extra_keys_lower:
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
-        extra_keys_lower = {k.lower() for k in (extra or {})}
         if "cache-control" not in extra_keys_lower:
             self.send_header("Cache-Control", "no-store")
         if getattr(self, "close_connection", False) and "connection" not in extra_keys_lower:
             self.send_header("Connection", "close")
-        for k, v in (extra or {}).items():
+        for k, v in extra_dict.items():
             self.send_header(k, v)
         self.end_headers()
         if getattr(self, "_head", False):
@@ -1134,7 +1396,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if length > max_bytes:
             self.close_connection = True
             raise _PayloadTooLarge()
-        raw = self.rfile.read(length)
+        extended_timeout = length > 1_000_000
+        if extended_timeout:
+            try:
+                self.connection.settimeout(120.0)
+            except Exception:
+                pass
+        try:
+            raw = self.rfile.read(length)
+        finally:
+            if extended_timeout:
+                try:
+                    self.connection.settimeout(30.0)
+                except Exception:
+                    pass
         try:
             data = json.loads(raw.decode("utf-8"))
             return data if isinstance(data, dict) else {}
@@ -1268,6 +1543,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(404, {"error": "非法路径"})
         fp = STATIC_DIR / name
         if not fp.is_file():
+            fp = SHARED_STATIC_DIR / name
+        if not fp.is_file():
             return self._json(404, {"error": "文件不存在"})
         ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
         ctype = {
@@ -1286,7 +1563,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             cache_ctl = "public, max-age=86400"
         else:
             cache_ctl = "no-cache"
-        self._send(200, fp.read_bytes(), ctype, extra={"Cache-Control": cache_ctl})
+        st = fp.stat()
+        etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        if _etag_matches(self.headers.get("If-None-Match") or "", etag):
+            return self._send(304, b"", ctype, extra={"Cache-Control": cache_ctl, "ETag": etag})
+        self._send(200, fp.read_bytes(), ctype, extra={"Cache-Control": cache_ctl, "ETag": etag})
 
     # ---- 登录
     def _login(self):
@@ -1398,6 +1679,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 })
             return self._json(200, {"sessions": sessions, "total": total})
 
+        m = re.fullmatch(r"/api/sessions/([^/]+)/events", path)
+        if m:
+            since_val = qi("since", 0)
+            return self._api_session_events(m.group(1), since_val if since_val is not None else 0)
+
         m = re.fullmatch(r"/api/sessions/([^/]+)/messages", path)
         if m:
             sid = m.group(1)
@@ -1409,7 +1695,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(400, {"error": "before/since 参数不是数字"})
             with db() as conn:
                 sess = conn.execute(
-                    "SELECT id, title, source, model, last_activity_at, message_count "
+                    "SELECT id, title, source, model, cwd, last_activity_at, message_count "
                     "FROM sessions WHERE id=?", (sid,)).fetchone()
                 if not sess:
                     return self._json(404, {"error": "会话不存在"})
@@ -1430,7 +1716,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "ORDER BY id DESC LIMIT ?", (sid, tail + 1)).fetchall()
                     has_more = len(rows) > tail
                     rows = list(reversed(rows[:tail]))
-            msgs = [row_to_msg(r) for r in rows
+            sess_cwd = _s(sess["cwd"])
+            msgs = [row_to_msg(r, base_cwd=sess_cwd) for r in rows
                     if (r["display_kind"] or "") not in ("hidden", "internal_notification")]
             return self._json(200, {
                 "session": {"id": sess["id"], "title": sess["title"] or "",
@@ -1482,17 +1769,125 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/models":
             return self._api_models()
 
+        if path == "/api/workspaces":
+            default_cwd = (get_env_map().get("DEFAULT_CWD") or os.environ.get("DEFAULT_CWD") or str(Path.home())).strip()
+            if not os.path.isdir(default_cwd):
+                default_cwd = str(Path.home())
+            dirs = []
+            seen = set()
+            for cand in (default_cwd, str(Path.home() / "Projects"), str(Path.home())):
+                c = (cand or "").strip()
+                if not c or not os.path.isdir(c):
+                    continue
+                k = os.path.normcase(os.path.abspath(c))
+                if k not in seen:
+                    seen.add(k)
+                    dirs.append({"path": c, "label": Path(c).name or c})
+            return self._json(200, {"workspaces": dirs, "default": default_cwd})
+
         return self._json(404, {"error": "接口不存在"})
 
+    def _api_session_events(self, sid: str, since_id: int = 0):
+        with db() as conn:
+            sess = conn.execute(
+                "SELECT id, title, source, model, cwd, last_activity_at, message_count "
+                "FROM sessions WHERE id=?", (sid,)).fetchone()
+        if not sess:
+            return self._json(404, {"error": "会话不存在"})
+
+        try:
+            self.connection.settimeout(None)
+        except Exception:
+            pass
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if getattr(self, "_head", False):
+            return
+
+        q_sub: queue.Queue = queue.Queue(maxsize=64)
+        with SSE_LOCK:
+            STREAM_SUBS.setdefault(sid, []).append(q_sub)
+
+        last_id = max(0, int(since_id or 0))
+        last_write = time.monotonic()
+
+        def _write_event(ev_name: str, data_obj: dict):
+            nonlocal last_write
+            payload = json.dumps(data_obj, ensure_ascii=False)
+            self.wfile.write(f"event: {ev_name}\ndata: {payload}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            last_write = time.monotonic()
+
+        def _push_new_msgs() -> bool:
+            nonlocal last_id
+            with db() as conn:
+                probe = conn.execute(
+                    "SELECT MAX(id) FROM messages WHERE session_id=?", (sid,)).fetchone()
+                max_id = int(probe[0] or 0) if probe else 0
+                if max_id <= last_id:
+                    return False
+                srow = conn.execute(
+                    "SELECT id, title, source, model, cwd, last_activity_at, message_count "
+                    "FROM sessions WHERE id=?", (sid,)).fetchone()
+                rows = conn.execute(
+                    "SELECT * FROM messages WHERE session_id=? AND id > ? "
+                    "ORDER BY id LIMIT 500", (sid, last_id)).fetchall()
+            if not rows:
+                return False
+            last_id = max(last_id, max(int(r["id"]) for r in rows))
+            sess_cwd = _s(srow["cwd"]) if srow else ""
+            msgs = [row_to_msg(r, base_cwd=sess_cwd) for r in rows
+                    if (r["display_kind"] or "") not in ("hidden", "internal_notification")]
+            if not msgs:
+                return False
+            s_obj = {
+                "id": srow["id"], "title": srow["title"] or "",
+                "source": srow["source"], "model": srow["model"],
+                "last_activity_at": srow["last_activity_at"],
+                "message_count": srow["message_count"],
+            } if srow else {"id": sid}
+            _write_event("messages", {"session": s_obj, "messages": msgs})
+            return True
+
+        try:
+            _write_event("meta", {"sessionId": sid})
+            _push_new_msgs()
+            while True:
+                with JOBS_LOCK:
+                    is_active = sid in SESSION_JOB
+                wait_sec = 0.6 if is_active else 2.5
+                try:
+                    ev_name, ev_data = q_sub.get(timeout=wait_sec)
+                    _push_new_msgs()
+                    _write_event(ev_name, ev_data)
+                except queue.Empty:
+                    sent = _push_new_msgs()
+                    if not sent and time.monotonic() - last_write >= 15.0:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        last_write = time.monotonic()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            try:
+                self.connection.settimeout(30.0)
+            except Exception:
+                pass
+            with SSE_LOCK:
+                subs = STREAM_SUBS.get(sid)
+                if subs and q_sub in subs:
+                    subs.remove(q_sub)
+                    if not subs:
+                        STREAM_SUBS.pop(sid, None)
+
     def _api_file(self, raw_path: str, download: str = ""):
-        raw_path = (raw_path or "").strip()
-        if raw_path.lower().startswith("file:///"):
-            raw_path = urllib.parse.unquote(raw_path[8:])
-        elif raw_path.lower().startswith("file://"):
-            raw_path = urllib.parse.unquote(raw_path[7:])
-        msys = re.fullmatch(r"/([A-Za-z])/(.*)", raw_path.replace("\\", "/"))
-        if msys:
-            raw_path = msys.group(1).upper() + ":/" + msys.group(2)
+        raw_path = _normalize_local_path(raw_path)
+        if not raw_path:
+            return self._json(400, {"error": "缺少文件路径"})
         try:
             fp = Path(raw_path).resolve()
             if _is_sensitive_path(fp):
@@ -1507,14 +1902,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except ValueError:
                 pass
             if not is_upload:
-                allowed = False
-                for root in _allowed_file_roots():
-                    try:
-                        fp.relative_to(root)
-                        allowed = True
-                        break
-                    except ValueError:
-                        continue
+                key = os.path.normcase(str(fp))
+                with _SESSION_FILES_LOCK:
+                    in_session_files = key in _SESSION_ALLOWED_FILES
+                allowed = in_session_files
+                if not allowed:
+                    for root in _allowed_file_roots():
+                        try:
+                            fp.relative_to(root)
+                            allowed = True
+                            break
+                        except ValueError:
+                            continue
                 if not allowed:
                     return self._json(403, {"error": "路径不在允许的工作区范围内"})
                 if fp.suffix.lower() not in MEDIA_EXT:
@@ -1533,12 +1932,64 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ".pdf": "application/pdf",
             ".txt": "text/plain; charset=utf-8",
             ".md": "text/markdown; charset=utf-8",
+            ".markdown": "text/markdown; charset=utf-8",
             ".csv": "text/csv; charset=utf-8",
+            ".tsv": "text/tab-separated-values; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".jsonl": "application/x-ndjson; charset=utf-8",
+            ".ipynb": "application/json; charset=utf-8",
+            ".py": "text/plain; charset=utf-8",
+            ".pyw": "text/plain; charset=utf-8",
+            ".js": "text/javascript; charset=utf-8",
+            ".mjs": "text/javascript; charset=utf-8",
+            ".cjs": "text/javascript; charset=utf-8",
+            ".jsx": "text/plain; charset=utf-8",
+            ".ts": "text/plain; charset=utf-8",
+            ".tsx": "text/plain; charset=utf-8",
+            ".vue": "text/plain; charset=utf-8",
+            ".svelte": "text/plain; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".scss": "text/plain; charset=utf-8",
+            ".less": "text/plain; charset=utf-8",
+            ".log": "text/plain; charset=utf-8",
+            ".yaml": "text/plain; charset=utf-8",
+            ".yml": "text/plain; charset=utf-8",
+            ".sh": "text/plain; charset=utf-8",
+            ".bash": "text/plain; charset=utf-8",
+            ".zsh": "text/plain; charset=utf-8",
+            ".bat": "text/plain; charset=utf-8",
+            ".cmd": "text/plain; charset=utf-8",
+            ".ps1": "text/plain; charset=utf-8",
+            ".ini": "text/plain; charset=utf-8",
+            ".conf": "text/plain; charset=utf-8",
+            ".cfg": "text/plain; charset=utf-8",
+            ".toml": "text/plain; charset=utf-8",
+            ".sql": "text/plain; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".html": "text/html; charset=utf-8",
+            ".htm": "text/html; charset=utf-8",
+            ".xml": "application/xml; charset=utf-8",
             ".png": "image/png",
             ".jpg": "image/jpeg",
             ".jpeg": "image/jpeg",
             ".gif": "image/gif",
             ".webp": "image/webp",
+            ".bmp": "image/bmp",
+            ".ico": "image/x-icon",
+            ".avif": "image/avif",
+            ".mp4": "video/mp4",
+            ".m4v": "video/mp4",
+            ".webm": "video/webm",
+            ".mov": "video/quicktime",
+            ".mkv": "video/x-matroska",
+            ".avi": "video/x-msvideo",
+            ".mp3": "audio/mpeg",
+            ".wav": "audio/wav",
+            ".m4a": "audio/mp4",
+            ".flac": "audio/flac",
+            ".ogg": "audio/ogg",
+            ".opus": "audio/opus",
+            ".aac": "audio/aac",
             ".zip": "application/zip",
         }
         ext_lower = fp.suffix.lower()
@@ -1547,9 +1998,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
         disp = "attachment" if (force_dl or (download or "").strip() in ("1", "true", "yes")) else "inline"
         clean_stem = re.sub(r'[^A-Za-z0-9_.-]', '', fp.stem)[:30] or "document"
         safe_ascii = clean_stem + ext_lower
-        self.send_response(200)
+
+        range_hdr = (self.headers.get("Range") or "").strip()
+        start = 0
+        end = file_size - 1
+        is_partial = False
+        if range_hdr and file_size > 0:
+            rm = re.fullmatch(r"bytes=(\d*)-(\d*)", range_hdr)
+            if rm and (rm.group(1) or rm.group(2)):
+                s_str, e_str = rm.group(1), rm.group(2)
+                if s_str and e_str:
+                    start, end = int(s_str), min(int(e_str), file_size - 1)
+                elif s_str:
+                    start, end = int(s_str), file_size - 1
+                else:
+                    suffix_len = int(e_str)
+                    start = max(0, file_size - suffix_len)
+                    end = file_size - 1
+                if start > end or start >= file_size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{file_size}")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    return
+                is_partial = True
+
+        send_len = (end - start + 1) if file_size > 0 else 0
+        self.send_response(206 if is_partial else 200)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(file_size))
+        self.send_header("Content-Length", str(send_len))
+        self.send_header("Accept-Ranges", "bytes")
+        if is_partial:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Cache-Control", "no-store")
@@ -1557,15 +2037,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Security-Policy", "sandbox")
         self.send_header("Content-Disposition", f"{disp}; filename=\"{safe_ascii}\"; filename*=UTF-8''{urllib.parse.quote(fp.name)}")
         self.end_headers()
-        if getattr(self, "_head", False):
+        if getattr(self, "_head", False) or send_len == 0:
             return
         try:
             with open(fp, "rb") as f:
-                while True:
-                    chunk = f.read(64 * 1024)
+                if start > 0:
+                    f.seek(start)
+                remaining = send_len
+                while remaining > 0:
+                    chunk = f.read(min(64 * 1024, remaining))
                     if not chunk:
                         break
                     self.wfile.write(chunk)
+                    remaining -= len(chunk)
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
@@ -1577,6 +2061,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(400, {"error": "未提供文件数据"})
 
         ext = Path(orig_filename).suffix.lower() or ".bin"
+        if ext in (".exe", ".bat", ".cmd", ".ps1", ".vbs", ".msi", ".dll"):
+            return self._json(403, {"error": "不允许上传可执行文件"})
         is_image = ext in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 
         if "," in data_str:
@@ -1655,6 +2141,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if proc is not None and proc.poll() is None:
             _kill_proc_tree(proc)
             killed = True
+        _notify_session(sid, "job", {"session_id": sid, "status": "done", "aborted": True})
         log(f"abort requested: sid={sid} killed={killed}")
         return self._json(200, {"ok": True, "aborted": True, "killed": killed})
 

@@ -105,6 +105,12 @@ def main() -> int:
         for key in suite_ctl.SERVICES:
             if not _RUNNING:
                 break
+            suppressed, _reason = suite_ctl.is_service_watchdog_suppressed(key, now)
+            if suppressed:
+                fail_counts[key] = 0
+                restart_streaks[key] = 0
+                next_retry_at[key] = 0.0
+                continue
             ok, code, _ = suite_ctl.probe_service(key, timeout=3.0)
             if ok:
                 if fail_counts[key] > 0 or restart_streaks[key] > 0:
@@ -126,7 +132,7 @@ def main() -> int:
             logger.warning("Restarting unhealthy service %s (attempt=%d, next_backoff=%ds)", key, restart_streaks[key] + 1, backoff)
             try:
                 suite_ctl.stop_service(key)
-                ok_start, msg = suite_ctl.start_service(key, repair_ts=True)
+                ok_start, msg = suite_ctl.start_service(key, repair_ts=True, skip_stop=True)
                 logger.info("Restart result for %s: ok=%s msg=%s", key, ok_start, msg)
                 if ok_start:
                     fail_counts[key] = 0

@@ -1,8 +1,9 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-app="mimo">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<script>if(!location.pathname.endsWith("/")&&!/\.[a-z0-9]+$/i.test(location.pathname))location.replace(location.pathname+"/"+location.search+location.hash);</script>
 <title>MiMo Desktop 远程访问</title>
 <link rel="manifest" href="static/manifest.webmanifest">
 <link rel="icon" type="image/png" href="static/icon-192.png?v=20261207">
@@ -11,396 +12,24 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="MiMo">
-<meta name="theme-color" content="#0f1115">
+<meta name="theme-color" content="#131823">
 <script>
-if(!location.pathname.endsWith("/") && !/\.[a-z0-9]+$/i.test(location.pathname))location.replace(location.pathname+"/"+location.search);
 try{var _t=localStorage.getItem("mimocode_theme");if(_t==="light"||_t==="dark")document.documentElement.dataset.theme=_t;}catch(e){}
 </script>
 <script src="static/marked.min.js?v=20261022b"></script>
 <script src="static/purify.min.js?v=20261022b"></script>
-<style>
-:root{
-  --bg:#0f1115; --panel:#171a21; --panel2:#1e222b; --line:#2a2f3a;
-  --fg:#e8eaf0; --muted:#98a0b0; --accent:#ff6900; --accent2:#ff8f3f;
-  --user:#243656; --user-fg:#e8eaf0; --bot:#1c2029; --danger:#ff6b6b; --ok:#3ecf8e;
-  --active-bg:#222a3d; --link:#8ab4f8;
-  --tool-bg:#15181f; --tool-fg:#a9b2c3;
-  --code-bg:#0c0e13; --code-fg:#e8eaf0;
-  --copy-bg:#202531; --copy-fg:#9fb0cc; --copy-border:#32394a; --copy-hover-bg:#2b3344; --copy-hover-fg:#fff;
-  --reason-bg:#141720; --reason-border:#282e3c; --reason-sum:#94a3b8; --reason-body:#a0aec0; --reason-dash:#262c3a;
-  --chip-bg:#242a38; --chip-fg:#9fb0cc;
-  --pop-shadow:0 16px 48px rgba(0,0,0,.55);
-  --card:var(--panel); --border:var(--line);
-  --foreground:var(--fg); --muted-foreground:var(--muted);
-  color-scheme:dark;
-}
-html[data-theme="light"]{
-  --bg:#f4f6fa; --panel:#ffffff; --panel2:#f0f3f9; --line:#e2e8f0;
-  --fg:#1e293b; --muted:#64748b; --accent:#ea580c; --accent2:#f97316;
-  --user:#dbeafe; --user-fg:#1e3a8a; --bot:#ffffff; --danger:#ef4444; --ok:#10b981;
-  --active-bg:#eff6ff; --link:#2563eb;
-  --tool-bg:#f8fafc; --tool-fg:#475569;
-  --code-bg:#f1f5f9; --code-fg:#0f172a;
-  --copy-bg:#ffffff; --copy-fg:#475569; --copy-border:#cbd5e1; --copy-hover-bg:#e2e8f0; --copy-hover-fg:#0f172a;
-  --reason-bg:#f8fafc; --reason-border:#e2e8f0; --reason-sum:#475569; --reason-body:#334155; --reason-dash:#cbd5e1;
-  --chip-bg:#f1f5f9; --chip-fg:#334155;
-  --pop-shadow:0 12px 36px rgba(15,23,42,.14);
-  --card:var(--panel); --border:var(--line);
-  --foreground:var(--fg); --muted-foreground:var(--muted);
-  color-scheme:light;
-}
-*{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
-html,body{
-  margin:0; padding:0; width:100%; height:100%;
-  position:fixed; inset:0; overflow:hidden;
-  overscroll-behavior:none; -webkit-overflow-scrolling:touch;
-}
-body{
-  background:var(--bg); color:var(--fg);
-  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-  font-size:15px; line-height:1.6;
-}
-#app{
-  display:flex; flex-direction:column; width:100%;
-  height:100%; height:100dvh; height:var(--app-h, 100dvh);
-  position:relative; top:var(--app-top, 0px); overflow:hidden;
-}
-
-/* ---------- 顶栏 ---------- */
-/* ---------- 主页面顶部品牌（紧凑） ---------- */
-.homeTop{
-  display:flex; align-items:center;
-  padding:calc(8px + env(safe-area-inset-top, 0px)) 12px 4px;
-  flex-shrink:0;
-}
-.brand{display:flex; align-items:center; gap:8px}
-.brandLogo{
-  width:26px; height:26px; border-radius:8px; flex-shrink:0;
-  background:linear-gradient(135deg,var(--accent),var(--accent2));
-  color:#fff; font-weight:700; font-size:14px;
-  display:inline-flex; align-items:center; justify-content:center;
-}
-.brandText{font-size:15px; font-weight:400; white-space:nowrap}
-.brandText b{
-  background:linear-gradient(135deg,var(--accent),var(--accent2));
-  -webkit-background-clip:text; background-clip:text; color:transparent;
-  font-weight:700;
-}
-.spacer{flex:1}
-button{
-  font:inherit; color:var(--fg); background:var(--panel2);
-  border:1px solid var(--line); border-radius:10px; padding:7px 14px; cursor:pointer;
-}
-button:hover{border-color:var(--accent)}
-button.primary{background:linear-gradient(135deg,var(--accent),var(--accent2)); border:none}
-button:disabled{opacity:.5; cursor:default}
-input,textarea{
-  font:inherit; color:var(--fg); background:var(--panel2);
-  border:1px solid var(--line); border-radius:10px; padding:9px 12px; outline:none;
-}
-input:focus,textarea:focus{border-color:var(--accent)}
-
-/* ---------- 登录 ---------- */
-#login{
-  position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
-  background:var(--bg); z-index:50;
-}
-#login .card{
-  background:var(--panel); border:1px solid var(--line); border-radius:16px;
-  padding:28px 24px; width:min(340px,88vw); display:flex; flex-direction:column; gap:12px;
-}
-#login h2{margin:0 0 6px; text-align:center}
-#login .err{color:var(--danger); font-size:13px; min-height:18px; text-align:center}
-
-/* ---------- 主体布局 ---------- */
-main{flex:1; display:flex; min-height:0}
-#list{
-  width:330px; border-right:1px solid var(--line);
-  background:var(--panel); flex-shrink:0;
-  display:flex; flex-direction:column; min-height:0;
-}
-#chatWrap{flex:1; display:flex; flex-direction:column; min-width:0}
-#listItems{
-  flex:1; overflow-y:auto; min-height:0;
-  -webkit-overflow-scrolling:touch; overscroll-behavior-y:contain; touch-action:pan-y;
-}
-.search{padding:4px 10px 8px; display:flex; gap:8px; flex-shrink:0}
-.search input{flex:1; min-width:0}
-.search select{
-  font:inherit; color:var(--fg); background:var(--panel2);
-  border:1px solid var(--line); border-radius:10px; padding:0 6px;
-}
-
-/* ---------- 会话条目 ---------- */
-.item{
-  padding:11px 14px; border-bottom:1px solid var(--line); cursor:pointer;
-  display:flex; flex-direction:column; gap:3px;
-}
-.item:hover{background:var(--panel2)}
-.item.active{background:var(--active-bg); border-left:3px solid var(--accent)}
-.item .t{
-  font-weight:600; font-size:14px; overflow:hidden;
-  text-overflow:ellipsis; white-space:nowrap;
-}
-.item .meta{display:flex; gap:8px; font-size:11.5px; color:var(--muted); align-items:center}
-.badge{
-  background:#2a3450; color:#9db8ff; border-radius:6px;
-  padding:1px 7px; font-size:10.5px; white-space:nowrap;
-}
-.badge.s-desktop{background:#2a3d2e; color:#8fe0a8}
-.badge.s-cron{background:#43322a; color:#f0b48a}
-.badge.s-feishu{background:#2a3550; color:#8ab4f8}
-.badge.s-tui,.badge.s-oneshot,.badge.s-local,.badge.s-gui{background:#322a4a; color:#b79dff}
-html[data-theme="light"] .badge{background:#dbeafe; color:#1d4ed8}
-html[data-theme="light"] .badge.s-desktop{background:#dcfce7; color:#15803d}
-html[data-theme="light"] .badge.s-cron{background:#ffedd5; color:#c2410c}
-html[data-theme="light"] .badge.s-feishu{background:#e0f2fe; color:#0369a1}
-html[data-theme="light"] .badge.s-tui,
-html[data-theme="light"] .badge.s-oneshot,
-html[data-theme="light"] .badge.s-local,
-html[data-theme="light"] .badge.s-gui{background:#f3e8ff; color:#6d28d9}
-.themeBtn{
-  padding:5px 10px; font-size:12.5px; border-radius:999px;
-  background:var(--panel2); border:1px solid var(--line); color:var(--fg);
-  display:inline-flex; align-items:center; gap:4px; cursor:pointer;
-  transition:all .15s; flex-shrink:0; user-select:none;
-}
-.themeBtn:hover{border-color:var(--accent)}
-
-/* ---------- 对话区 ---------- */
-#chatHead{
-  padding:calc(6px + env(safe-area-inset-top, 0px)) 12px 6px;
-  border-bottom:1px solid var(--line); background:var(--panel);
-  display:flex; align-items:center; gap:10px; flex-shrink:0;
-}
-#chatHead .title{font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-#chatHead .sub{font-size:11.5px; color:var(--muted)}
-#msgs{flex:1; overflow-y:auto; padding:16px 12px 8px}
-.msg{margin:0 auto 14px; max-width:860px; display:flex; flex-direction:column}
-.msg .who{font-size:11px; color:var(--muted); margin:0 4px 4px}
-.bubble{
-  padding:10px 14px; border-radius:14px; overflow-wrap:anywhere;
-}
-.msg.user .bubble{background:var(--user); color:var(--user-fg); border-bottom-right-radius:4px}
-.msg.assistant .bubble{background:var(--bot); border:1px solid var(--line); border-bottom-left-radius:4px}
-.msg.tool .bubble{
-  background:var(--tool-bg); border:1px dashed var(--line); font-size:12.5px;
-  font-family:ui-monospace,Consolas,monospace; color:var(--tool-fg); max-height:220px; overflow:auto;
-}
-.msg.system .bubble{background:transparent; border:1px dashed var(--line); color:var(--muted); font-size:12.5px}
-.msg .bubble pre{
-  position:relative;
-  background:var(--code-bg); color:var(--code-fg); border:1px solid var(--line);
-  border-radius:8px; padding:34px 12px 10px; overflow-x:auto; margin:8px 0;
-}
-.copyCodeBtn{
-  position:absolute; top:6px; right:6px;
-  background:var(--copy-bg); color:var(--copy-fg); border:1px solid var(--copy-border);
-  border-radius:6px; font-size:11px; padding:2px 8px;
-  cursor:pointer; opacity:0.85; transition:all .15s; user-select:none; z-index:2;
-}
-.copyCodeBtn:hover{opacity:1; color:var(--copy-hover-fg); background:var(--copy-hover-bg)}
-.copyCodeBtn.copied{color:var(--ok); border-color:var(--ok)}
-
-/* 深度思考折叠块 */
-.reasoningWrap{
-  margin-bottom:10px; padding:7px 11px;
-  background:var(--reason-bg); border:1px solid var(--reason-border);
-  border-radius:10px; font-size:12.5px;
-}
-.reasoningSummary{
-  cursor:pointer; display:flex; align-items:center; gap:6px;
-  color:var(--reason-sum); user-select:none; font-weight:500; outline:none;
-}
-.reasoningSummary::-webkit-details-marker{display:none}
-.reasoningWrap[open] .reasoningCaret{transform:rotate(180deg)}
-.reasoningCaret{margin-left:auto; font-size:11px; color:#64748b; transition:transform .2s}
-.reasoningBody{
-  margin-top:8px; padding-top:8px; border-top:1px dashed var(--reason-dash);
-  color:var(--reason-body); white-space:pre-wrap; line-height:1.55; font-size:12px;
-  max-height:320px; overflow-y:auto; word-break:break-word;
-}
-.msg .bubble code{font-family:ui-monospace,Consolas,monospace; font-size:.92em}
-.msg .bubble pre code{font-size:12.5px}
-.msg .bubble table{border-collapse:collapse; margin:8px 0; display:block; max-width:100%; overflow-x:auto}
-.msg .bubble th,.msg .bubble td{border:1px solid var(--line); padding:5px 10px; font-size:13px}
-.msg .bubble img{max-width:100%; border-radius:8px; margin:6px 0}
-.msg .bubble p{margin:6px 0}
-.msg .bubble h1,.msg .bubble h2,.msg .bubble h3{margin:12px 0 6px; line-height:1.35}
-.msg .bubble a{color:var(--link)}
-.msg .bubble ul,.msg .bubble ol{padding-left:22px; margin:6px 0}
-.toolcalls{margin-top:8px; display:flex; flex-wrap:wrap; gap:6px}
-.toolchip{
-  background:var(--chip-bg); border:1px solid var(--line); color:var(--chip-fg);
-  border-radius:8px; padding:2px 9px; font-size:11.5px;
-  font-family:ui-monospace,Consolas,monospace;
-}
-.expander{cursor:pointer; color:var(--accent); font-size:12px; margin-top:6px}
-
-/* 思考中 */
-#thinking{
-  display:none; max-width:860px; margin:0 auto 12px; padding:10px 14px;
-  background:var(--bot); border:1px solid var(--line); border-radius:14px; color:var(--muted);
-}
-#thinking.on{display:block}
-.dots span{
-  display:inline-block; width:6px; height:6px; margin-left:4px; border-radius:50%;
-  background:var(--accent); animation:blink 1.2s infinite;
-}
-.dots span:nth-child(2){animation-delay:.2s}
-.dots span:nth-child(3){animation-delay:.4s}
-@keyframes blink{0%,80%,100%{opacity:.25} 40%{opacity:1}}
-
-/* ---------- 输入区 ---------- */
-#inputBar{
-  padding:6px 10px calc(6px + env(safe-area-inset-bottom));
-  border-top:1px solid var(--line); background:var(--panel); flex-shrink:0;
-}
-.homeComposer{
-  padding:6px 10px calc(6px + env(safe-area-inset-bottom));
-  border-top:1px solid var(--line); flex-shrink:0;
-}
-.composer{
-  background:var(--panel2); border:1px solid var(--line); border-radius:20px;
-  padding:5px 7px 5px 11px; display:flex; flex-direction:column;
-  max-width:860px; margin:0 auto; width:100%;
-}
-.composerInputRow{display:flex; align-items:flex-end; gap:8px; width:100%}
-.composer textarea{
-  flex:1; min-width:0; background:transparent; border:none; resize:none;
-  min-height:30px; max-height:140px; line-height:1.45; padding:4px 2px; outline:none;
-}
-.composer textarea:focus{border:none; outline:none}
-.attachWrap{position:relative; display:inline-flex; align-items:center}
-.attachBtn{
-  width:30px; height:30px; border-radius:50%; border:1px solid var(--line);
-  background:transparent; color:var(--fg); font-size:19px; line-height:1;
-  display:inline-flex; align-items:center; justify-content:center;
-  flex-shrink:0; cursor:pointer; margin-bottom:2px; transition:all .15s;
-}
-.attachBtn:hover{border-color:var(--accent); color:var(--accent); background:var(--panel)}
-.attachBtn:disabled{opacity:.4; cursor:not-allowed}
-.imgPreviewBar{
-  display:flex; align-items:center; gap:8px; padding:6px 10px; margin-bottom:6px;
-  background:var(--bot); border:1px solid var(--line); border-radius:12px;
-}
-.imgThumb{
-  width:36px; height:36px; object-fit:cover; border-radius:6px;
-  border:1px solid var(--line); background:#000; flex-shrink:0;
-}
-.fileIcon{
-  font-size:20px; line-height:1; display:inline-flex; align-items:center; justify-content:center;
-  width:36px; height:36px; background:var(--panel2); border-radius:6px; border:1px solid var(--line); flex-shrink:0;
-}
-.attachMeta{display:flex; flex-direction:column; min-width:0; flex:1}
-.attachName{font-size:12.5px; color:var(--fg); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:500}
-.attachSize{font-size:11px; color:var(--muted); margin-top:1px}
-.imgRemove{
-  background:transparent; border:none; color:var(--muted); font-size:15px;
-  cursor:pointer; padding:2px 6px; border-radius:4px; flex-shrink:0;
-}
-.imgRemove:hover{color:#ff5c5c; background:rgba(255,92,92,0.1)}
-.msgImgWrap{margin:8px 0}
-.msgImg{max-width:min(100%, 360px); max-height:260px; border-radius:8px; border:1px solid var(--line); display:block; cursor:pointer}
-.msgFileCard{
-  display:flex; align-items:center; gap:10px; padding:8px 12px; margin:8px 0;
-  background:var(--panel2); border:1px solid var(--line); border-radius:10px;
-  cursor:pointer; max-width:min(100%, 360px); transition:all 0.15s;
-  color:inherit; text-decoration:none;
-  -webkit-touch-callout: none;
-  -webkit-user-select: none;
-  user-select: none;
-}
-.msgFileCard:hover{border-color:var(--accent); background:var(--panel)}
-.msgFileCard.mfcPressing{transform:scale(0.97); opacity:0.85}
-.mfcIcon{font-size:22px; flex-shrink:0}
-.mfcInfo{display:flex; flex-direction:column; min-width:0; flex:1}
-.mfcName{font-size:13px; font-weight:500; color:var(--fg); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-.mfcHint{font-size:11px; color:var(--muted); margin-top:2px}
-.composerRow{display:flex; align-items:center; gap:6px}
-.pill{
-  display:inline-flex; align-items:center; gap:5px; background:transparent;
-  border:1px solid var(--line); border-radius:999px; padding:4px 10px;
-  font-size:12.5px; color:var(--fg); max-width:200px; overflow:hidden;
-  white-space:nowrap; text-overflow:ellipsis; cursor:pointer;
-}
-.pill:hover{border-color:var(--accent)}
-.pill .caret{color:var(--muted); font-size:10px; flex-shrink:0}
-.pill .pillText{overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-.sendBtn{
-  margin-left:auto; width:32px; height:32px; border-radius:50%; border:none;
-  background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#fff;
-  font-size:15px; display:inline-flex; align-items:center; justify-content:center;
-  flex-shrink:0;
-}
-.sendBtn:disabled{opacity:.45}
-.abortBtn{
-  padding:4px 10px; border-radius:999px; border:1px solid var(--danger);
-  background:transparent; color:var(--danger); font-size:12px; font-weight:500;
-  display:inline-flex; align-items:center; gap:4px; flex-shrink:0; cursor:pointer;
-}
-.abortBtn:hover{background:rgba(255,107,107,.12)}
-.logoutBtn{
-  padding:5px 10px; font-size:12.5px; border-radius:999px; margin-left:6px;
-  background:var(--panel2); border:1px solid var(--line); color:var(--muted);
-  cursor:pointer; flex-shrink:0;
-}
-.logoutBtn:hover{border-color:var(--danger); color:var(--danger)}
-
-/* ---------- 模型/强度选择弹层（模仿客户端） ---------- */
-#pickerPopover{
-  position:fixed; z-index:70; background:var(--panel); border:1px solid var(--line);
-  border-radius:16px; width:min(380px,92vw); max-height:min(62vh,520px);
-  display:none; flex-direction:column; overflow:hidden;
-  box-shadow:var(--pop-shadow);
-}
-#pickerPopover.open{display:flex}
-#pickerHead{
-  display:flex; align-items:center; justify-content:space-between;
-  padding:12px 16px 6px; font-weight:600;
-}
-#pickerSearch{margin:4px 12px 8px}
-#pickerList{overflow-y:auto; padding:0 8px 12px}
-.pg-head{
-  font-size:11px; letter-spacing:.08em; color:var(--muted);
-  padding:12px 10px 5px; text-transform:uppercase;
-}
-.pg-item{
-  display:flex; align-items:center; justify-content:space-between; gap:10px;
-  padding:10px 12px; border-radius:12px; cursor:pointer; font-size:14.5px;
-}
-.pg-item:hover{background:var(--panel2)}
-.pg-item.active{background:var(--active-bg)}
-.pg-item .sub{color:var(--muted); font-size:11px; flex-shrink:0}
-.pg-empty{padding:20px; text-align:center; color:var(--muted); font-size:13px}
-#emptyHint{
-  flex:1; display:flex; align-items:center; justify-content:center;
-  color:var(--muted); flex-direction:column; gap:10px; padding:20px; text-align:center;
-}
-.loadMore{display:block; margin:0 auto 14px}
-
-/* ---------- 选择弹层（模仿客户端） ---------- */
-
-/* ---------- 手机适配 ---------- */
-@media (max-width:820px){
-  #list{
-    position:absolute; inset:0; width:100%; height:100%;
-    z-index:20; border-right:none;
-  }
-  #list.hide{display:none}
-  #chatWrap{width:100%; height:100%}
-  /* 移动端强制 16px 阻止 iOS 获焦自动放大与左右偏移 */
-  input, textarea, select{
-    font-size:16px !important;
-  }
-}
-</style>
+<link rel="stylesheet" href="static/ui-theme.css?v=20261208e">
+<script src="static/ui-enhance.js?v=20261208e"></script>
 </head>
 <body>
 
 <div id="login">
   <div class="card">
-    <h2>🔐 MiMo Desktop 远程访问</h2>
+    <div class="loginBrand">
+      <img class="loginLogo" src="static/icon-192.png?v=20261207" alt="MiMo Desktop">
+      <h2>MiMo Desktop 远程访问</h2>
+      <div class="loginSub">登录以管理并继续本地会话</div>
+    </div>
     <input id="loginUser" placeholder="用户名" autocomplete="username">
     <input id="loginPass" type="password" placeholder="密码" autocomplete="current-password">
     <button class="primary" id="loginBtn">登录</button>
@@ -412,13 +41,20 @@ html[data-theme="light"] .badge.s-gui{background:#f3e8ff; color:#6d28d9}
   <main>
     <aside id="list">
       <div class="homeTop">
-        <div class="brand"><span class="brandLogo">M</span><span class="brandText">MiMo Desktop<b>远程访问</b></span></div>
+        <div class="brand">
+          <img class="brandLogoImg" src="static/icon-192.png?v=20261207" alt="MiMo Desktop">
+          <span class="brandText">MiMo Desktop<span class="brandSubTag">远程访问</span></span>
+        </div>
         <div class="spacer"></div>
-        <button id="themeBtnHome" class="themeBtn" type="button" title="切换明亮/暗色主题">☀️ 亮色</button>
-        <button id="logoutBtnHome" class="logoutBtn" type="button" title="退出登录">退出</button>
+        <button id="themeBtnHome" class="themeBtn" type="button" title="切换明亮/暗色主题"></button>
+        <button id="logoutBtnHome" class="logoutBtn" type="button" title="退出登录"><svg class="ui-ico sm" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg><span>退出</span></button>
       </div>
       <div class="search">
-        <input id="searchInput" placeholder="搜索会话 / 内容…">
+        <div class="searchBox">
+          <span class="searchIcon"><svg class="ui-ico sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span>
+          <input id="searchInput" placeholder="搜索会话 / 内容…">
+          <button id="searchClear" class="searchClear" type="button" title="清空搜索"><svg class="ui-ico xs" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
         <select id="sourceFilter">
           <option value="chats" selected>全部会话</option>
           <option value="all">含已归档</option>
@@ -432,49 +68,55 @@ html[data-theme="light"] .badge.s-gui{background:#f3e8ff; color:#6d28d9}
         <div class="composer">
           <div class="imgPreviewBar" id="homeAttachPreview" style="display:none">
             <img class="imgThumb" id="homeAttachThumb" src="" style="display:none">
-            <span class="fileIcon" id="homeAttachIcon" style="display:none">📄</span>
+            <span class="fileIcon" id="homeAttachIcon" style="display:none"></span>
             <div class="attachMeta">
               <span class="attachName" id="homeAttachName"></span>
               <span class="attachSize" id="homeAttachSize"></span>
             </div>
-            <button class="imgRemove" id="homeAttachRemove" title="移除附件">✕</button>
+            <button class="imgRemove" id="homeAttachRemove" type="button" title="移除附件"><svg class="ui-ico sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
           </div>
           <div class="composerInputRow">
-            <div class="attachWrap">
-              <button class="attachBtn" id="homeAttachBtn" title="添加附件或图片">+</button>
-              <input type="file" id="homeFileInput" style="display:none">
-            </div>
-            <textarea id="homeInput" placeholder="输入内容，直接新建会话…（Enter 发送）"></textarea>
+            <textarea id="homeInput" rows="1" placeholder="输入内容，直接新建会话…"></textarea>
           </div>
           <div class="composerRow">
-            <button class="pill" id="homeCwdPill" title="选择工作区目录">
-              <span class="pillText" id="homeCwdPillText">📁 默认目录</span><span class="caret">▾</span>
-            </button>
-            <button class="pill" id="homeModelPill" title="选择模型">
-              <span class="pillText" id="homeModelPillText">默认模型</span><span class="caret">▾</span>
-            </button>
-            <button class="pill" id="homeEffortPill" title="选择思考强度">
-              <span class="pillText" id="homeEffortPillText">High</span><span class="caret">▾</span>
-            </button>
-            <button class="sendBtn" id="homeSendBtn" title="新建会话并发送">➤</button>
+            <div class="attachWrap">
+              <button class="attachBtn" id="homeAttachBtn" type="button" title="添加附件或图片"><svg class="ui-ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+              <input type="file" id="homeFileInput" style="display:none">
+            </div>
+            <div class="composerPills">
+              <button class="pill" id="homeCwdPill" type="button" title="选择工作区目录">
+                <svg class="ui-ico xs" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg><span class="pillText" id="homeCwdPillText">默认目录</span><span class="caret"><svg class="ui-ico xs" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
+              </button>
+              <button class="pill" id="homeModelPill" type="button" title="选择模型">
+                <span class="pillText" id="homeModelPillText">默认模型</span><span class="caret"><svg class="ui-ico xs" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
+              </button>
+              <button class="pill" id="homeEffortPill" type="button" title="选择思考强度">
+                <span class="pillText" id="homeEffortPillText">High</span><span class="caret"><svg class="ui-ico xs" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
+              </button>
+            </div>
+            <button class="sendBtn" id="homeSendBtn" type="button" title="新建会话并发送"><svg class="ui-ico" viewBox="0 0 24 24"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg></button>
           </div>
         </div>
       </div>
     </aside>
     <section id="chatWrap">
       <div id="emptyHint">
-        <div style="font-size:42px">💬</div>
-        <div>从左侧选择一个对话窗口，<br>查看内容并继续远程对话</div>
+        <div class="emptyLogoWrap">
+          <img src="static/icon-192.png?v=20261207" alt="MiMo Desktop">
+        </div>
+        <div class="emptyTitle">MiMo Desktop 远程工作台</div>
+        <div class="emptyDesc">从左侧选择一个对话窗口查看完整记录，或在左下角直接新建远程会话</div>
       </div>
       <div id="chatHead" style="display:none">
-        <button id="backBtn" title="返回主页面">← 返回</button>
-        <div style="min-width:0">
+        <button id="backBtn" type="button" title="返回会话列表"><svg class="ui-ico" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg><span>返回</span></button>
+        <div class="chatHeadInfo">
           <div class="title" id="chatTitle"></div>
           <div class="sub" id="chatSub"></div>
         </div>
-        <div class="spacer"></div>
-        <button id="themeBtnChat" class="themeBtn" type="button" title="切换明亮/暗色主题">☀️</button>
-        <button id="renameBtn" title="重命名">✏️</button>
+        <div class="chatHeadActions">
+          <button id="themeBtnChat" class="themeBtn" type="button" title="切换明亮/暗色主题"></button>
+          <button id="renameBtn" type="button" title="重命名会话"><svg class="ui-ico" viewBox="0 0 24 24"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg></button>
+        </div>
       </div>
       <div id="msgs" style="display:none">
         <button class="loadMore" id="earlierBtn" style="display:none">加载更早的消息…</button>
@@ -485,29 +127,31 @@ html[data-theme="light"] .badge.s-gui{background:#f3e8ff; color:#6d28d9}
         <div class="composer">
           <div class="imgPreviewBar" id="chatAttachPreview" style="display:none">
             <img class="imgThumb" id="chatAttachThumb" src="" style="display:none">
-            <span class="fileIcon" id="chatAttachIcon" style="display:none">📄</span>
+            <span class="fileIcon" id="chatAttachIcon" style="display:none"></span>
             <div class="attachMeta">
               <span class="attachName" id="chatAttachName"></span>
               <span class="attachSize" id="chatAttachSize"></span>
             </div>
-            <button class="imgRemove" id="chatAttachRemove" title="移除附件">✕</button>
+            <button class="imgRemove" id="chatAttachRemove" type="button" title="移除附件"><svg class="ui-ico sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
           </div>
           <div class="composerInputRow">
-            <div class="attachWrap">
-              <button class="attachBtn" id="chatAttachBtn" title="添加附件或图片">+</button>
-              <input type="file" id="chatFileInput" style="display:none">
-            </div>
-            <textarea id="msgInput" placeholder="给 MiMo Desktop 发消息…（Enter 发送）"></textarea>
+            <textarea id="msgInput" rows="1" placeholder="给 MiMo Desktop 发消息…"></textarea>
           </div>
           <div class="composerRow">
-            <button class="pill" id="modelPill" title="选择模型">
-              <span class="pillText" id="modelPillText">模型</span><span class="caret">▾</span>
-            </button>
-            <button class="pill" id="effortPill" title="选择思考强度">
-              <span class="pillText" id="effortPillText">Max</span><span class="caret">▾</span>
-            </button>
-            <button class="abortBtn" id="abortBtn" type="button" title="停止当前生成" style="display:none">⏹ 停止</button>
-            <button class="sendBtn" id="sendBtn" title="发送">➤</button>
+            <div class="attachWrap">
+              <button class="attachBtn" id="chatAttachBtn" type="button" title="添加附件或图片"><svg class="ui-ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+              <input type="file" id="chatFileInput" style="display:none">
+            </div>
+            <div class="composerPills">
+              <button class="pill" id="modelPill" type="button" title="选择模型">
+                <span class="pillText" id="modelPillText">模型</span><span class="caret"><svg class="ui-ico xs" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
+              </button>
+              <button class="pill" id="effortPill" type="button" title="选择思考强度">
+                <span class="pillText" id="effortPillText">Max</span><span class="caret"><svg class="ui-ico xs" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
+              </button>
+            </div>
+            <button class="abortBtn" id="abortBtn" type="button" title="停止当前生成" style="display:none"><svg class="ui-ico xs" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor" stroke="none"/></svg><span>停止</span></button>
+            <button class="sendBtn" id="sendBtn" type="button" title="发送"><svg class="ui-ico" viewBox="0 0 24 24"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg></button>
           </div>
         </div>
       </div>
@@ -516,7 +160,7 @@ html[data-theme="light"] .badge.s-gui{background:#f3e8ff; color:#6d28d9}
 </div>
 
 <div id="pickerPopover">
-  <div id="pickerHead"><span id="pickerTitle">模型</span><button id="pickerClose">✕</button></div>
+  <div id="pickerHead"><span id="pickerTitle">模型</span><button id="pickerClose" type="button" title="关闭"><svg class="ui-ico sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
   <input id="pickerSearch" placeholder="搜索…">
   <div id="pickerList"></div>
 </div>
@@ -531,17 +175,8 @@ function applyTheme(theme) {
   document.documentElement.dataset.theme = isLight ? "light" : "dark";
   try { localStorage.setItem("mimocode_theme", isLight ? "light" : "dark"); } catch (e) {}
   const metaTheme = document.querySelector('meta[name="theme-color"]');
-  if (metaTheme) metaTheme.setAttribute("content", isLight ? "#f4f6fa" : "#0f1115");
-  const homeBtn = $("themeBtnHome");
-  const chatBtn = $("themeBtnChat");
-  if (homeBtn) {
-    homeBtn.textContent = isLight ? "🌙 暗色" : "☀️ 亮色";
-    homeBtn.title = isLight ? "切换到暗色主题" : "切换到明亮主题";
-  }
-  if (chatBtn) {
-    chatBtn.textContent = isLight ? "🌙" : "☀️";
-    chatBtn.title = isLight ? "切换到暗色主题" : "切换到明亮主题";
-  }
+  if (metaTheme) metaTheme.setAttribute("content", isLight ? "#ffffff" : "#131823");
+  if (window.UIKit) window.UIKit.updateThemeButtons(isLight);
 }
 function toggleTheme() {
   const cur = document.documentElement.dataset.theme === "light" ? "light" : "dark";
@@ -555,6 +190,7 @@ function toggleTheme() {
   const chatBtn = $("themeBtnChat");
   if (homeBtn) homeBtn.onclick = toggleTheme;
   if (chatBtn) chatBtn.onclick = toggleTheme;
+  if (window.UIKit) window.UIKit.syncComposerPlaceholders("MiMo Desktop");
 })();
 const state = {
   sessions: [], offset: 0, total: 0, kw: "", source: "chats",
@@ -570,7 +206,7 @@ const state = {
 
 // ---------- 基础请求 ----------
 // 站点可能挂在 /app/ 等子路径下（tailscale serve --set-path），API 前缀随部署路径走
-const API_BASE = location.pathname.replace(/\/(index\.html)?$/, "/");
+const API_BASE = (() => { const p = location.pathname.replace(/\/(index\.html)?$/, "/"); return p.endsWith("/") ? p : p + "/"; })();
 async function api(path, opts = {}) {
   const headers = Object.assign({"X-MiMo-Web": "1"}, opts.headers || {});
   if (opts.body) headers["Content-Type"] = "application/json";
@@ -640,13 +276,14 @@ function sourceBadge(s, cwd) {
   return `<span class="badge s-${key}" title="${escapeHtml(cwd || "")}">${escapeHtml(label)}</span>`;
 }
 function itemHtml(s) {
+  const msgIco = window.UIKit ? window.UIKit.icon("msg") : "";
   return `
     <div class="item ${state.current === s.id ? "active" : ""}" data-id="${escapeHtml(String(s.id))}">
       <div class="t">${escapeHtml(s.title)}</div>
       <div class="meta">
         ${sourceBadge(s.source, s.cwd)}
-        <span>${fmtTime(s.last_activity_at)}</span>
-        <span>💬 ${escapeHtml(String(s.message_count ?? 0))}</span>
+        <span class="metaTime">${fmtTime(s.last_activity_at)}</span>
+        <span class="metaCnt">${msgIco}${escapeHtml(String(s.message_count ?? 0))}</span>
       </div>
     </div>`;
 }
@@ -842,38 +479,9 @@ async function copyText(text) {
 
 // 为所有代码块（pre）增强一键复制按钮
 function enhanceCodeBlocks(container) {
-  (container || document).querySelectorAll("pre").forEach(pre => {
-    if (pre.querySelector(".copyCodeBtn")) return;
-    const btn = document.createElement("button");
-    btn.className = "copyCodeBtn";
-    btn.textContent = "复制";
-    btn.type = "button";
-    btn.title = "复制代码";
-    btn.onclick = async (e) => {
-      e.stopPropagation();
-      const codeEl = pre.querySelector("code");
-      let text = "";
-      if (codeEl) {
-        text = codeEl.innerText;
-      } else {
-        const clone = pre.cloneNode(true);
-        clone.querySelectorAll(".copyCodeBtn").forEach(b => b.remove());
-        text = clone.innerText;
-      }
-      const ok = await copyText(text);
-      if (ok) {
-        btn.textContent = "已复制 ✓";
-        btn.classList.add("copied");
-        setTimeout(() => {
-          btn.textContent = "复制";
-          btn.classList.remove("copied");
-        }, 1800);
-      } else {
-        alert("复制失败，请手动选择复制");
-      }
-    };
-    pre.appendChild(btn);
-  });
+  if (window.UIKit && typeof window.UIKit.enhanceCodeBlocks === "function") {
+    window.UIKit.enhanceCodeBlocks(container);
+  }
 }
 
 // 展开按钮用事件委托绑定一次，避免每次渲染全表扫描
@@ -883,14 +491,18 @@ $("msgList").addEventListener("click", async (e) => {
   el.textContent = "加载中…";
   try {
     const data = await api(`/api/sessions/${encodeURIComponent(state.current)}/messages/${encodeURIComponent(el.dataset.id)}`);
-    const fullContent = (data.message && data.message.content) || "";
+    const fullMsg = data.message || {};
+    const fullContent = fullMsg.content || "";
     const msgWrap = el.closest(".msg");
+    const rec = state.msgs.find(x => String(x.id) === String(el.dataset.id));
+    if (rec) { rec.content = fullContent; rec.truncated = false; }
+    if (el.dataset.role === "tool" && msgWrap && window.UIKit) {
+      const merged = Object.assign({}, rec || {}, fullMsg, { content: fullContent, truncated: false });
+      msgWrap.innerHTML = window.UIKit.renderToolMessage(merged, fmtTime, { full: true, open: true });
+      return;
+    }
     const bubble = el.previousElementSibling;
-    if (el.dataset.role === "tool" && bubble) {
-      bubble.textContent = fullContent;
-      bubble.style.maxHeight = "none";
-      enhanceCodeBlocks(bubble);
-    } else if (bubble) {
+    if (bubble) {
       const bodyDiv = bubble.querySelector(".msgBody");
       const local = extractLocalFiles(fullContent);
       if (bodyDiv) {
@@ -899,10 +511,6 @@ $("msgList").addEventListener("click", async (e) => {
         bubble.innerHTML = renderMarkdown(local.text);
       }
       enhanceCodeBlocks(bubble);
-      if (msgWrap) {
-        const rec = state.msgs.find(x => String(x.id) === String(el.dataset.id));
-        if (rec) { rec.content = fullContent; rec.truncated = false; }
-      }
     }
     el.remove();
   } catch (err) {
@@ -930,632 +538,45 @@ function formatSize(bytes) {
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
   return (bytes / (1024 * 1024)).toFixed(1) + " MB";
 }
-function getFileIcon(name) {
-  const ext = (name || "").split(".").pop().toLowerCase();
-  if (["pdf"].includes(ext)) return "📑";
-  if (["doc", "docx", "wps"].includes(ext)) return "📝";
-  if (["xls", "xlsx", "csv"].includes(ext)) return "📊";
-  if (["ppt", "pptx"].includes(ext)) return "📽️";
-  if (["zip", "rar", "7z", "tar", "gz"].includes(ext)) return "📦";
-  if (["mp3", "wav", "m4a", "flac"].includes(ext)) return "🎵";
-  if (["mp4", "mov", "avi", "mkv"].includes(ext)) return "🎬";
-  if (["py", "js", "ts", "html", "css", "json", "yaml", "yml", "sql", "sh", "bat"].includes(ext)) return "💻";
-  return "📄";
-}
-// ---------- 本地文件提取（模型输出 MEDIA:、独立路径行、markdown 图片、@file 等，均支持多张） ----------
-const LOCAL_IMG_RE = /\.(png|jpe?g|gif|webp|bmp|svg|heic|heif)$/i;
-const LOCAL_FILE_RE = /\.(png|jpe?g|gif|webp|bmp|svg|heic|heif|mp4|webm|mov|mp3|wav|m4a|flac|pdf|docx?|xlsx?|pptx?|txt|md|csv|zip)$/i;
-const LOCAL_PATH_START = /^(?:[A-Za-z]:[\\/]|file:\/\/\/|\/[A-Za-z]\/|\\\\)/;
-const PATH_END_OK = /^[\s，。、,!！;；:：)）\]】」"'`>～~]/;
-
-function normLocalPath(p) {
-  let s = (p || "").trim();
-  s = s.replace(/^file:\/\/\//i, "");
-  try { s = decodeURIComponent(s); } catch (e) {}
-  s = s.replace(/\\/g, "/");
-  const m = s.match(/^\/([A-Za-z])\/(.*)$/);   // MSYS 风格 /d/... → D:/...
-  if (m) s = m[1].toUpperCase() + ":/" + m[2];
-  return s;
-}
-
-// MEDIA: 后面可能跟说明文字/标点，截出真正的文件路径（最短合法前缀；两遍扫描处理「x.png.」结尾的句子）
-function trimToFilePath(raw) {
-  const s = (raw || "").trim();
-  for (let strict = 0; strict < 2; strict++) {
-    for (let i = 4; i <= s.length; i++) {
-      const cand = s.slice(0, i);
-      if (!LOCAL_FILE_RE.test(cand)) continue;
-      if (i === s.length) return cand;
-      const next = s[i];
-      if (PATH_END_OK.test(next)) return cand;
-      if (strict === 1 && next === ".") return cand;
-    }
-  }
-  return "";
-}
-
-function extractLocalFiles(content) {
-  let text = content || "";
-  const codeBlocks = [];
-  text = text.replace(/```[\s\S]*?```/g, (m) => {
-    const idx = codeBlocks.length;
-    codeBlocks.push(m);
-    return `\u0000CODEBLOCK_${idx}\u0000`;
-  });
-  const imgs = [];
-  const files = [];
-  const addFile = (rawPath) => {
-    const p = normLocalPath(rawPath);
-    if (!p || !LOCAL_FILE_RE.test(p)) return;
-    (LOCAL_IMG_RE.test(p) ? imgs : files).push(p);
-  };
-  // 1) MEDIA:<路径>——模型交付产物（图片/文档）的落库标记，行内或独立成行
-  text = text.replace(/MEDIA:([^\r\n]+)/gi, (mm, raw) => {
-    const p = trimToFilePath(raw);
-    if (!p) return mm;
-    addFile(p);
-    return raw.slice(raw.indexOf(p) + p.length);   // 保留路径后面的说明文字
-  });
-  // 2) 独占一行的本地绝对路径（仅图片，避免误吞代码块里的普通路径文本）
-  text = text.replace(/(^|\n)[ \t]*((?:[A-Za-z]:[\\/]|file:\/\/\/|\/[A-Za-z]\/)[^\r\n]*?)[ \t]*(?=\n|$)/gm, (mm, lead, p) => {
-    const t = (p || "").trim();
-    if (!t || !LOCAL_PATH_START.test(t) || !LOCAL_IMG_RE.test(normLocalPath(t))) return mm;
-    addFile(t);
-    return lead;
-  });
-  // 3) markdown 图片指向本地文件 → 走 /api/file 预览
-  text = text.replace(/!\[[^\]]*\]\(\s*<?((?:MEDIA:|file:\/\/\/|[A-Za-z]:[\\/]|\/[A-Za-z]\/|\\\\)[^)\s>]*)>?\s*\)/gi, (mm, p) => {
-    addFile(String(p).replace(/^MEDIA:/i, ""));
-    return "";
-  });
-  // 4) 历史图片标记与 @file: 附件
-  text = text.replace(/\[Image attached at:\s*([^\]\r\n]+?\.(?:png|jpe?g|gif|webp|bmp|heic|heif))\s*\]/gi, (mm, p) => { addFile(p); return ""; });
-  text = text.replace(/image_url:\s*([^\s~\]\r\n]+\.(?:png|jpe?g|gif|webp|bmp|heic|heif))/gi, (mm, p) => { addFile(p); return ""; });
-  text = text.replace(/@image:([^\s\]\r\n]+\.(?:png|jpe?g|gif|webp|bmp|heic|heif))/gi, (mm, p) => { addFile(p); return ""; });
-  text = text.replace(/@file:(?:`([^`\r\n]+)`|([^\s\r\n]+))/gi, (mm, a, b) => { addFile(a || b || ""); return ""; });
-  text = text.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_, i) => codeBlocks[Number(i)] || "");
-  return {
-    text: text.replace(/!\[[^\]]*\]\(\s*\)/g, "").replace(/\n{3,}/g, "\n\n"),
-    imgs: [...new Set(imgs)],
-    files: [...new Set(files)].filter(p => !LOCAL_IMG_RE.test(p)),
-  };
-}
-
-// ---------- 文件预览浮层（图片 / PDF / Word / Excel / PPT / 音视频，全部站内显示） ----------
-const _pvLoaded = {};
-// 预览库脚本懒加载：地址按站点部署前缀拼绝对路径（避免子路径下相对路径错位），
-// 带版本号打破 iOS Safari 记忆缓存，30 秒超时给出可操作的提示而不是永远「加载中」
-const PV_BUILD = "20261022b";
-function loadScriptOnce(src) {
-  if (_pvLoaded[src]) return _pvLoaded[src];
-  _pvLoaded[src] = new Promise((res, rej) => {
-    const base = API_BASE.replace(/\/$/, "");
-    const url = base + "/" + src.replace(/^\//, "") +
-                (src.includes("?") ? "&" : "?") + "v=" + PV_BUILD;
-    const s = document.createElement("script");
-    let done = false;
-    const timer = setTimeout(() => {
-      if (done) return;
-      done = true; delete _pvLoaded[src]; s.remove();
-      rej(new Error("预览组件加载超时（网络慢或被缓存），请点右上角按钮在其他应用中打开"));
-    }, 30000);
-    s.src = url;
-    s.onload = () => { if (!done) { done = true; clearTimeout(timer); res(); } };
-    s.onerror = () => {
-      if (done) return;
-      done = true; clearTimeout(timer); delete _pvLoaded[src]; s.remove();
-      rej(new Error("预览组件加载失败，请点右上角按钮在其他应用中打开"));
-    };
-    document.head.appendChild(s);
-  });
-  return _pvLoaded[src];
-}
-
-function getMimeType(filename) {
-  const ext = (filename || "").split(".").pop().toLowerCase();
-  const map = {
-    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    doc: "application/msword",
-    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    ppt: "application/vnd.ms-powerpoint",
-    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    xls: "application/vnd.ms-excel",
-    pdf: "application/pdf",
-    txt: "text/plain; charset=utf-8",
-    md: "text/markdown; charset=utf-8",
-    csv: "text/csv; charset=utf-8",
-    zip: "application/zip",
-    png: "image/png",
-    jpg: "image/jpeg",
-    jpeg: "image/jpeg",
-    gif: "image/gif",
-    webp: "image/webp",
-    heic: "image/heic",
-    heif: "image/heif",
-    mp3: "audio/mpeg",
-    wav: "audio/wav",
-    mp4: "video/mp4",
-  };
-  return map[ext] || "application/octet-stream";
-}
-
-// 全局 LRU 文件 Blob 缓存（上限 20 条），杜绝重复网络请求与内存膨胀
-const _fileBlobCache = new Map();
-const MAX_BLOB_CACHE = 20;
-
-async function getFileBlob(path) {
-  if (_fileBlobCache.has(path)) {
-    const hit = _fileBlobCache.get(path);
-    _fileBlobCache.delete(path);
-    _fileBlobCache.set(path, hit);
-    return hit.file;
-  }
-  const fname = path.split(/[\\/]/).pop() || "文件";
-  const url = API_BASE + "api/file/" + encodeURIComponent(fname) + "?path=" + encodeURIComponent(path);
-  const res = await fetch(url, { credentials: "same-origin" });
-  if (!res.ok) throw new Error("文件读取失败 " + res.status);
-  const blob = await res.blob();
-  const mime = getMimeType(fname) || blob.type || "application/octet-stream";
-  const file = new File([blob], fname, { type: mime, lastModified: Date.now() });
-  while (_fileBlobCache.size >= MAX_BLOB_CACHE) {
-    const oldestKey = _fileBlobCache.keys().next().value;
-    const oldEntry = _fileBlobCache.get(oldestKey);
-    _fileBlobCache.delete(oldestKey);
-    if (oldEntry && oldEntry.objUrl) {
-      try { URL.revokeObjectURL(oldEntry.objUrl); } catch (_) {}
-    }
-  }
-  _fileBlobCache.set(path, { file, objUrl: null });
-  return file;
-}
-
-async function shareFileDirectly(encPath) {
-  const path = decodeURIComponent(encPath);
-  const fname = path.split(/[\\/]/).pop() || "文件";
-  const fileUrl = API_BASE + "api/file/" + encodeURIComponent(fname) + "?path=" + encodeURIComponent(path);
-
-  try {
-    const file = await getFileBlob(path);
-    if (navigator.share) {
-      if (!navigator.canShare || navigator.canShare({ files: [file] })) {
-        await navigator.share({
-          files: [file],
-        });
-        return;
-      }
-    }
-    // 降级：如果不支持 navigator.share，走标准下载
-    const a = document.createElement("a");
-    a.href = fileUrl + "&download=1";
-    a.download = fname;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  } catch (err) {
-    if (err && err.name !== "AbortError") {
-      console.warn("Share failed, falling back to download:", err);
-      const a = document.createElement("a");
-      a.href = fileUrl + "&download=1";
-      a.download = fname;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    }
-  }
-}
-
-function ensurePreviewOverlay() {
-  let root = document.getElementById("pvOverlay");
-  if (root) return root;
-  const style = document.createElement("style");
-  style.textContent = `
-#pvOverlay{position:fixed; inset:0; z-index:1000; background:var(--card); display:flex; flex-direction:column; will-change:transform}
-#pvOverlay[hidden]{display:none}
-#pvHead{display:flex; align-items:center; gap:8px; padding:calc(10px + env(safe-area-inset-top, 0px)) 12px 10px; border-bottom:1px solid var(--border); flex-shrink:0}
-#pvTitle{flex:1; font-size:14px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--foreground)}
-#pvShare{padding:6px 10px; border-radius:8px; border:1px solid var(--border); background:var(--panel2); color:var(--foreground); font-size:13px; cursor:pointer; flex-shrink:0; display:inline-flex; align-items:center; gap:4px; white-space:nowrap}
-#pvShare:hover{border-color:var(--accent)}
-#pvWps{padding:6px 12px; border-radius:8px; border:1px solid var(--accent); background:var(--accent); color:#fff; font-size:13px; font-weight:500; cursor:pointer; flex-shrink:0; display:inline-flex; align-items:center; gap:4px; white-space:nowrap}
-#pvWps:hover{opacity:0.9}
-#pvClose{padding:6px 10px; border-radius:8px; border:1px solid var(--border); background:transparent; color:var(--foreground); font-size:13px; cursor:pointer; flex-shrink:0; white-space:nowrap}
-#pvToast{position:fixed; top:60px; left:50%; transform:translateX(-50%); background:rgba(0,0,0,0.85); color:#fff; padding:10px 18px; border-radius:24px; font-size:13px; z-index:9999; box-shadow:0 4px 16px rgba(0,0,0,0.3); pointer-events:none; transition:opacity 0.25s, transform 0.25s; opacity:0; text-align:center; max-width:88vw; line-height:1.5}
-#pvBody{flex:1; overflow:auto; -webkit-overflow-scrolling:touch; padding:12px; color:var(--foreground)}
-#pvBody img{max-width:100%; height:auto; border-radius:8px}
-#pvBody iframe{width:100%; height:100%; border:0; background:#fff}
-#pvBody video, #pvBody audio{width:100%; max-height:70vh}
-#pvBody table{border-collapse:collapse; font-size:12px; margin:8px 0}
-#pvBody td, #pvBody th{border:1px solid var(--border); padding:3px 8px; white-space:nowrap; max-width:280px; overflow:hidden; text-overflow:ellipsis}
-#pvBody h1,#pvBody h2,#pvBody h3{margin:12px 0 6px}
-#pvBody p{margin:6px 0; line-height:1.7}
-#pvBody table, #pvBody canvas{max-width:100%}
-#pvNav{display:flex; align-items:center; justify-content:center; gap:12px; padding:8px 0}
-#pvNav button{padding:6px 14px; border-radius:8px; border:1px solid var(--border); background:transparent; color:var(--foreground); cursor:pointer}
-#pvHint{padding:30px 10px; text-align:center; color:var(--muted-foreground); line-height:2}
-.pvSheetName{font-weight:600; margin:14px 0 4px; color:var(--muted-foreground)}
-.pvTableWrap{overflow:auto; max-height:70vh; border:1px solid var(--border); border-radius:8px}
-#pvWpsModal{position:fixed; inset:0; z-index:1020; background:rgba(0,0,0,0.55); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px); display:none; align-items:center; justify-content:center; padding:18px}
-#pvWpsModal.show{display:flex}
-.pvWpsBox{background:var(--panel); border:1px solid var(--border); border-radius:16px; padding:20px 18px 16px; width:100%; max-width:340px; box-shadow:0 12px 32px rgba(0,0,0,0.45); text-align:center; -webkit-user-select:none; user-select:none}
-.pvWpsTitle{font-size:16px; font-weight:600; color:var(--foreground); margin-bottom:10px}
-.pvWpsDesc{font-size:13px; color:var(--muted-foreground); line-height:1.6; margin-bottom:18px; text-align:left; background:var(--panel2); padding:10px 12px; border-radius:10px; border:1px solid var(--border)}
-.pvWpsBtns{display:flex; gap:10px}
-.pvWpsBtnCancel{flex:1; padding:10px 8px; border-radius:10px; border:1px solid var(--border); background:var(--panel2); color:var(--foreground); font-size:13px; font-weight:500; cursor:pointer; -webkit-tap-highlight-color:transparent}
-.pvWpsBtnCancel:active{opacity:0.75}
-.pvWpsBtnProceed{flex:1.2; padding:10px 8px; border-radius:10px; border:none; background:var(--accent); color:#fff; font-size:13px; font-weight:600; cursor:pointer; white-space:nowrap; -webkit-tap-highlight-color:transparent}
-.pvWpsBtnProceed:active{opacity:0.85}
-`;
-  document.head.appendChild(style);
-  root = document.createElement("div");
-  root.id = "pvOverlay";
-  root.hidden = true;
-  root.innerHTML = `
-    <div id="pvHead">
-      <button id="pvClose">✕ 关闭</button>
-      <div id="pvTitle"></div>
-      <button id="pvShare" title="直接在当前页面原地弹出系统分享面板（发给 DeepSeek、百度网盘、豆包等）">📤 系统分享</button>
-      <button id="pvWps" title="直通 WPS Office 编辑查看">🚀 WPS 打开</button>
-    </div>
-    <div id="pvBody"></div>
-    <div id="pvWpsModal">
-      <div class="pvWpsBox">
-        <div class="pvWpsTitle">💡 跳转确认</div>
-        <div class="pvWpsDesc">提示：即将进入 iOS 系统页跳转 WPS，进入后可通过轻触底栏切回标签页。</div>
-        <div class="pvWpsBtns">
-          <button id="pvWpsCancel" class="pvWpsBtnCancel" type="button">取消留在当前页</button>
-          <button id="pvWpsProceed" class="pvWpsBtnProceed" type="button">继续前往打开 ➔</button>
-        </div>
-      </div>
-    </div>`;
-  document.body.appendChild(root);
-  root.querySelector("#pvClose").onclick = () => {
-    root.hidden = true;
-    root.style.transform = "translateX(0)";
-    root.querySelectorAll("video, audio").forEach(media => {
-      try { media.pause(); media.src = ""; media.load(); } catch (_) {}
-    });
-    document.getElementById("pvBody").innerHTML = "";
-    const m = root.querySelector("#pvWpsModal");
-    if (m) m.classList.remove("show");
-  };
-  // ---------- iOS 最左侧向右滑动返回（界面 2：关闭预览浮层） ----------
-  (function initPvOverlaySwipe(overlay) {
-    let startX = 0, startY = 0, tracking = false, currentDx = 0;
-    const EDGE_WIDTH = 38;
-    const THRESHOLD = 70;
-
-    overlay.addEventListener("touchstart", (e) => {
-      if (overlay.hidden || e.touches.length !== 1 || overlay.querySelector("#pvWpsModal.show")) return;
-      const t = e.touches[0];
-      if (t.clientX <= EDGE_WIDTH) {
-        startX = t.clientX;
-        startY = t.clientY;
-        tracking = true;
-        currentDx = 0;
-        overlay.style.transition = "none";
-      } else {
-        tracking = false;
-      }
-    }, { passive: true });
-
-    overlay.addEventListener("touchmove", (e) => {
-      if (!tracking || e.touches.length !== 1) return;
-      const t = e.touches[0];
-      const dx = t.clientX - startX;
-      const dy = t.clientY - startY;
-
-      if (dx < 0) {
-        overlay.style.transform = "translateX(0)";
-        return;
-      }
-      if (Math.abs(dy) > Math.abs(dx) * 0.8 && dx < 20) {
-        tracking = false;
-        overlay.style.transition = "transform 0.2s cubic-bezier(0.16, 1, 0.3, 1)";
-        overlay.style.transform = "translateX(0)";
-        return;
-      }
-
-      currentDx = dx;
-      overlay.style.transform = `translateX(${dx}px)`;
-    }, { passive: true });
-
-    overlay.addEventListener("touchend", (e) => {
-      if (!tracking) return;
-      tracking = false;
-      overlay.style.transition = "transform 0.22s cubic-bezier(0.16, 1, 0.3, 1)";
-      if (currentDx >= THRESHOLD) {
-        overlay.style.transform = "translateX(100%)";
-        setTimeout(() => {
-          overlay.querySelector("#pvClose").click();
-          overlay.style.transform = "translateX(0)";
-        }, 200);
-      } else {
-        overlay.style.transform = "translateX(0)";
-      }
-    }, { passive: true });
-  })(root);
-  return root;
-}
-
-async function previewFile(encPath) {
-  const path = decodeURIComponent(encPath);
-  const fname = path.split(/[\\/]/).pop() || "文件";
-  const ext = (fname.split(".").pop() || "").toLowerCase();
-  // 使用带文件名的友好路径：/api/file/<文件名>?path=... 保证各浏览器与 iOS 明确感知扩展名
-  const url = API_BASE + "api/file/" + encodeURIComponent(fname) + "?path=" + encodeURIComponent(path);
-  const root = ensurePreviewOverlay();
-  const body = root.querySelector("#pvBody");
-  root.querySelector("#pvTitle").textContent = fname;
-
-  function showToast(msg, ms = 3800) {
-    let t = document.getElementById("pvToast");
-    if (!t) {
-      t = document.createElement("div");
-      t.id = "pvToast";
-      document.body.appendChild(t);
-    }
-    t.textContent = msg;
-    t.style.opacity = "1";
-    t.style.transform = "translateX(-50%) translateY(0)";
-    clearTimeout(t._timer);
-    t._timer = setTimeout(() => {
-      t.style.opacity = "0";
-      t.style.transform = "translateX(-50%) translateY(-10px)";
-    }, ms);
-  }
-
-  function triggerDownload() {
-    const a = document.createElement("a");
-    a.href = url + "&download=1";
-    a.download = fname;
-    a.rel = "noopener";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  }
-
-  const isDoc = ["docx", "doc", "pptx", "ppt", "xlsx", "xls", "pdf"].includes(ext);
-
-  // 预热 Blob
-  getFileBlob(path).catch(() => {});
-
-  // 1. 直通 WPS 按钮
-  const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || 
-    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-  const wpsBtn = root.querySelector("#pvWps");
-  const wpsModal = root.querySelector("#pvWpsModal");
-  const wpsCancel = root.querySelector("#pvWpsCancel");
-  const wpsProceed = root.querySelector("#pvWpsProceed");
-
-  if (wpsBtn) {
-    if (isDoc) {
-      wpsBtn.style.display = "inline-flex";
-      wpsBtn.onclick = () => {
-        if (isIOS) {
-          if (wpsModal) {
-            wpsModal.classList.add("show");
-          } else {
-            window.location.href = url;
-          }
-        } else {
-          triggerDownload();
-          showToast("💡 正在打开系统页：点击「在 “WPS Office” 中打开」即可秒开！");
-        }
-      };
-    } else {
-      wpsBtn.style.display = "none";
-    }
-  }
-
-  if (wpsCancel && wpsProceed && wpsModal) {
-    wpsCancel.onclick = (e) => {
-      e.stopPropagation();
-      wpsModal.classList.remove("show");
-    };
-    wpsProceed.onclick = (e) => {
-      e.stopPropagation();
-      wpsModal.classList.remove("show");
-      window.location.href = url;
-    };
-    wpsModal.onclick = (e) => {
-      if (e.target === wpsModal) {
-        wpsModal.classList.remove("show");
-      }
-    };
-  }
-
-  // 2. 原地系统分享按钮
-  const shareBtn = root.querySelector("#pvShare");
-  if (shareBtn) {
-    if (navigator.share) {
-      shareBtn.style.display = "inline-flex";
-      shareBtn.textContent = "📤 系统分享";
-      shareBtn.onclick = () => {
-        shareFileDirectly(encPath);
-      };
-    } else {
-      // PC 桌面端 / 不支持 navigator.share 的环境：自适应为下载按钮，保证电脑端绝不丢失入口
-      shareBtn.style.display = "inline-flex";
-      shareBtn.textContent = "📥 下载文件";
-      shareBtn.onclick = () => triggerDownload();
-    }
-  }
-
-  root.hidden = false;
-  body.innerHTML = '<div id="pvHint">加载中…</div>';
-
-  const hint = (msg) => { body.innerHTML = `<div id="pvHint">${msg}</div>`; };
-
-  try {
-    if (["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "heic", "heif"].includes(ext)) {
-      body.innerHTML = "";
-      const img = document.createElement("img");
-      img.src = url;
-      img.onerror = () => hint("图片加载失败，可点右上角按钮打开");
-      body.appendChild(img);
-      return;
-    }
-    if (ext === "pdf") {
-      body.innerHTML = "";
-      const f = document.createElement("iframe");
-      f.src = url;
-      body.appendChild(f);
-      return;
-    }
-    if (["mp4", "webm", "mov"].includes(ext)) {
-      body.innerHTML = "";
-      const v = document.createElement("video");
-      v.src = url; v.controls = true;
-      v.onerror = () => hint("视频无法播放（格式不受浏览器支持），可点右上角按钮打开");
-      body.appendChild(v);
-      return;
-    }
-    if (["mp3", "wav", "m4a", "flac"].includes(ext)) {
-      body.innerHTML = "";
-      const a = document.createElement("audio");
-      a.src = url; a.controls = true;
-      body.appendChild(a);
-      return;
-    }
-    if (ext === "docx") {
-      await loadScriptOnce("static/mammoth.browser.min.js");
-      const resp = await fetch(url, { credentials: "same-origin" });
-      if (!resp.ok) throw new Error("文件读取失败 " + resp.status);
-      const buf = await resp.arrayBuffer();
-      const r = await window.mammoth.convertToHtml({ arrayBuffer: buf });
-      body.innerHTML = sanitizeHtml(r.value);
-      return;
-    }
-    if (ext === "pptx") {
-      await loadScriptOnce("static/jszip.min.js");
-      await loadScriptOnce("static/chart.umd.min.js");
-      await loadScriptOnce("static/PptxViewJS.min.js");
-      const buf = await (await fetch(url)).arrayBuffer();
-      body.innerHTML = `<div id="pvNav"><button id="pvPrev">‹ 上一页</button><span id="pvPage"></span><button id="pvNext">下一页 ›</button></div><div style="text-align:center"><canvas id="pvCanvas"></canvas></div>`;
-      const viewer = new window.PptxViewJS.PPTXViewer({
-        canvas: body.querySelector("#pvCanvas"), slideSizeMode: "fit", backgroundColor: "#ffffff",
-      });
-      await viewer.loadFile(buf);
-      const total = viewer.getSlideCount() || 0;
-      if (total <= 0) {
-        hint("该演示文稿没有幻灯片");
-        return;
-      }
-      const page = body.querySelector("#pvPage");
-      const prevBtn = body.querySelector("#pvPrev");
-      const nextBtn = body.querySelector("#pvNext");
-      let isRendering = false;
-      const show = async (i) => {
-        if (isRendering) return;
-        isRendering = true;
-        try {
-          await viewer.render(null, { slideIndex: i });
-          page.textContent = (i + 1) + " / " + total;
-          prevBtn.disabled = (i <= 0);
-          nextBtn.disabled = (i >= total - 1);
-          prevBtn.style.opacity = (i <= 0) ? "0.35" : "1";
-          nextBtn.style.opacity = (i >= total - 1) ? "0.35" : "1";
-        } finally {
-          isRendering = false;
-        }
-      };
-      await show(0);
-      prevBtn.onclick = async () => {
-        const i = viewer.getCurrentSlideIndex();
-        if (i > 0) await show(i - 1);
-      };
-      nextBtn.onclick = async () => {
-        const i = viewer.getCurrentSlideIndex();
-        if (i < total - 1) await show(i + 1);
-      };
-      return;
-    }
-    if (["xlsx", "xls", "csv"].includes(ext)) {
-      await loadScriptOnce("static/xlsx.full.min.js");
-      const buf = await (await fetch(url)).arrayBuffer();
-      const wb = window.XLSX.read(buf, { type: "array" });
-      let html = "";
-      for (const name of wb.SheetNames) {
-        const sheet = wb.Sheets[name];
-        if (!sheet) continue;
-        const rows = window.XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" });
-        if (!rows || !rows.length) {
-          html += `<div class="pvSheetName">📄 ${escapeHtml(name)} <span style="font-weight:normal;opacity:0.7">（空工作表）</span></div>`;
-          continue;
-        }
-        html += `<div class="pvSheetName">📄 ${escapeHtml(name)}</div><div class="pvTableWrap"><table>`;
-        rows.slice(0, 500).forEach((row, i) => {
-          const cells = (row || []).slice(0, 100);
-          html += "<tr>" + cells.map(c => i === 0 ? `<th>${escapeHtml(String(c))}</th>` : `<td>${escapeHtml(String(c))}</td>`).join("") + "</tr>";
-        });
-        html += "</table></div>";
-        if (rows.length > 500) html += `<div class="pvSheetName">（共 ${rows.length} 行，仅显示前 500 行，其余请下载查看）</div>`;
-      }
-      body.innerHTML = html || '<div id="pvHint">表格为空</div>';
-      return;
-    }
-    hint(`该格式（.${escapeHtml(ext)}）暂不支持在线预览<br><a href="${url}" target="_blank" rel="noopener" style="color:var(--accent)">点这里用系统预览打开 / 长按分享</a>`);
-  } catch (e) {
-    hint("预览失败：" + escapeHtml(String(e && e.message || e)) +
-         `<br><a href="${url}" target="_blank" rel="noopener" style="color:var(--accent)">点这里用系统预览打开 / 长按分享</a>`);
-  }
-}
-
 function msgHtml(m) {
   const roleMap = {user: "user", assistant: "assistant", tool: "tool", system: "system"};
   const cls = roleMap[m.role] || "system";
-  const who = {
-    user: "你",
-    assistant: "MiMo Desktop",
-    tool: "🔧 " + escapeHtml(m.tool_name || "工具"),
-    system: "系统",
-  }[m.role] || escapeHtml(String(m.role || "消息"));
   const safeId = escapeHtml(String(m.id));
   const safeRole = escapeHtml(String(m.role || "system"));
+  if (m.role === "tool" && window.UIKit) {
+    return `<div class="msg tool" id="m${safeId}">${window.UIKit.renderToolMessage(m, fmtTime)}</div>`;
+  }
+  const whoName = {
+    user: "你",
+    assistant: "MiMo Desktop",
+    tool: m.tool_name || "工具",
+    system: "系统",
+  }[m.role] || String(m.role || "消息");
+  const timeStr = m.timestamp ? fmtTime(m.timestamp) : "";
+  const whoBar = window.UIKit
+    ? window.UIKit.renderWhoBar(m.role, whoName, timeStr, "static/icon-192.png?v=20261207", m.role === "user" || m.role === "assistant")
+    : `<div class="who">${escapeHtml(whoName)}${timeStr ? " · " + timeStr : ""}</div>`;
   let extraImg = "";
   let extraFile = "";
   let textContent = m.content || "";
-  if (m.content) {
-    // 模型输出 MEDIA: 路径、独立路径行、markdown 本地图、历史图片标记、@file 附件（均支持多张）
-    const local = extractLocalFiles(m.content);
+  if (m.role !== "tool") {
+    const local = typeof mergeMessageFiles === "function"
+      ? mergeMessageFiles(m)
+      : extractLocalFiles(m.content || "");
     textContent = local.text;
-    if (local.imgs.length) {
-      extraImg = local.imgs.map(p =>
-        `<div class="msgImgWrap"><img src="${API_BASE}api/file?path=${safeEncPath(p)}" class="msgImg" loading="lazy" alt="图片" onclick="previewFile('${safeEncPath(p)}')" onerror="this.closest('.msgImgWrap').style.display='none'"></div>`).join("");
-    }
-    if (local.files.length) {
-      extraFile = local.files.map(p => {
-        const fname = p.split(/[\\/]/).pop() || "附件文件";
-        return `<div class="msgFileCard" data-path="${safeEncPath(p)}" data-name="${escapeHtml(fname)}"
-              onclick="previewFile('${safeEncPath(p)}')">
-          <span class="mfcIcon">${getFileIcon(fname)}</span>
-          <div class="mfcInfo">
-            <span class="mfcName">${escapeHtml(fname)}</span>
-            <span class="mfcHint">点击预览 · 长按可分享/下载 ↗</span>
-          </div>
-        </div>`;
-      }).join("");
-    }
+    const cards = typeof buildFileCardsHtml === "function"
+      ? buildFileCardsHtml(local.imgs, local.files)
+      : { extraImg: "", extraFile: "" };
+    extraImg = cards.extraImg;
+    extraFile = cards.extraFile;
   }
-  let extraReasoning = "";
-  if (m.role === "assistant" && m.reasoning) {
-    extraReasoning = `<details class="reasoningWrap">
-      <summary class="reasoningSummary">
-        <span>🧠 思考过程</span>
-        <span class="reasoningCaret">▾</span>
-      </summary>
-      <div class="reasoningBody">${escapeHtml(m.reasoning)}</div>
-    </details>`;
-  }
+  const extraReasoning = (m.role === "assistant" && m.reasoning && window.UIKit)
+    ? window.UIKit.renderReasoningBlock(m.reasoning)
+    : "";
+  const chipFn = (tc) => window.UIKit ? window.UIKit.renderToolChip(tc) : `<span class="toolchip">${escapeHtml(tc.name)}</span>`;
   let inner = "";
-  if (m.role === "tool") {
-    const isLongTool = m.truncated || (m.content || "").length > 6000;
-    inner = `<div class="bubble"${isLongTool ? ' style="max-height:220px;overflow:auto"' : ""}>${escapeHtml((m.content || "").slice(0, 6000))}</div>`;
-    if (isLongTool) {
-      inner += `<div class="expander" data-id="${safeId}" data-role="${safeRole}">展开全部…</div>`;
-    }
-  } else if (m.role === "assistant" && !m.content && m.tool_calls) {
-    inner = `<div class="bubble">${extraReasoning}<div class="toolcalls">${m.tool_calls.map(
-      tc => `<span class="toolchip">⚙ ${escapeHtml(tc.name)}</span>`).join("")}</div></div>`;
+  if (m.role === "assistant" && !textContent && m.tool_calls) {
+    inner = `<div class="bubble">${extraReasoning}${extraImg}${extraFile}<div class="toolcalls">${m.tool_calls.map(chipFn).join("")}</div></div>`;
   } else {
     const bodyRender = (m.role === "assistant" && m.streaming && !textContent && !extraImg && !extraFile)
       ? `<span style="color:var(--muted)">正在生成回复…</span>`
@@ -1566,13 +587,10 @@ function msgHtml(m) {
     }
   }
   let extra = "";
-  if (m.tool_calls && m.content) {
-    extra = `<div class="toolcalls">${m.tool_calls.map(
-      tc => `<span class="toolchip">⚙ ${escapeHtml(tc.name)}</span>`).join("")}</div>`;
+  if (m.tool_calls && textContent) {
+    extra = `<div class="toolcalls">${m.tool_calls.map(chipFn).join("")}</div>`;
   }
-  return `<div class="msg ${cls}" id="m${safeId}">
-    <div class="who">${who}${m.timestamp ? " · " + fmtTime(m.timestamp) : ""}</div>
-    ${inner}${extra}</div>`;
+  return `<div class="msg ${cls}" id="m${safeId}">${whoBar}${inner}${extra}</div>`;
 }
 
 // ---------- 打开会话 ----------
@@ -1768,9 +786,14 @@ function renderStreamDraft() {
     el = document.createElement("div");
     el.id = "streamDraft";
     el.className = "msg assistant";
-    el.innerHTML = `<div class="who">MiMo Desktop · 实时输出中</div><div class="bubble">` +
+    const whoHtml = window.UIKit
+      ? window.UIKit.renderWhoBar("assistant", "MiMo Desktop", "实时输出中", "static/icon-192.png?v=20261207", false)
+      : `<div class="who">MiMo Desktop · 实时输出中</div>`;
+    const sparkIco = window.UIKit ? window.UIKit.icon("sparkle") : "";
+    const caretIco = window.UIKit ? window.UIKit.icon("chevronDown") : "";
+    el.innerHTML = `${whoHtml}<div class="bubble">` +
       `<details class="reasoningWrap" open style="display:none">` +
-      `<summary class="reasoningSummary"><span>🧠 正在思考</span><span class="reasoningCaret">▾</span></summary>` +
+      `<summary class="reasoningSummary"><span class="reasoningIco">${sparkIco}</span><span>正在思考</span><span class="reasoningCaret">${caretIco}</span></summary>` +
       `<div class="reasoningBody"></div></details>` +
       `<div class="msgBody"></div></div>`;
     $("msgList").appendChild(el);
@@ -2158,7 +1181,7 @@ function autoGrow() {
 msgInput.addEventListener("input", autoGrow);
 msgInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-    if (window.innerWidth <= 820 && navigator.maxTouchPoints > 0) return;
+    if (window.UIKit && window.UIKit.shouldEnterSend ? !window.UIKit.shouldEnterSend() : (window.innerWidth <= 820 && navigator.maxTouchPoints > 0)) return;
     e.preventDefault(); sendCurrent();
   }
 });
@@ -2192,17 +1215,12 @@ function resetWindowScroll() {
   }
 }
 function setAppH() {
-  const vv = window.visualViewport;
-  const prevH = parseFloat(document.documentElement.style.getPropertyValue("--app-h")) || window.innerHeight;
-  const h = vv ? vv.height : window.innerHeight;
-  const top = vv ? vv.offsetTop : 0;
-  document.documentElement.style.setProperty("--app-h", h + "px");
-  document.documentElement.style.setProperty("--app-top", top + "px");
-  resetWindowScroll();
-  // 移动端软键盘弹出（高度明显变小）且处于会话窗口时，自动平滑触底对齐最新消息
-  if (state.current && prevH - h > 120) {
-    setTimeout(() => scrollBottom(true), 60);
+  if (window.UIKit && window.UIKit.syncViewport) {
+    window.UIKit.syncViewport(() => {
+      if (state.current) setTimeout(() => scrollBottom(true), 60);
+    });
   }
+  resetWindowScroll();
 }
 setAppH();
 if (window.visualViewport) {
@@ -2266,6 +1284,10 @@ function boot() {
     } else {
       onAppResume();
     }
+  });
+  window.addEventListener("beforeunload", () => {
+    stopMsgPolling();
+    pauseSessionSSE();
   });
 
   // ---------- iOS 最左侧向右滑动返回（界面 1：聊天会话 -> 会话列表） ----------
@@ -2427,9 +1449,9 @@ function modelLabel(key) {
   return key;
 }
 function cwdLabel(p) {
-  if (!p) return "📁 默认目录";
+  if (!p) return "默认目录";
   const seg = String(p).split(/[\\/]/).filter(Boolean).pop();
-  return "📁 " + (seg || p);
+  return seg || p;
 }
 function renderPills() {
   $("modelPillText").textContent = state.sessModel ? modelLabel(state.sessModel) : "默认模型";
@@ -2455,20 +1477,9 @@ function openPicker(kind, opts) {
     }).catch(() => {});
   }
   // 弹层锚在对应胶囊按钮上方（约束在 visualViewport 内部，防止手机软键盘遮挡）
-  const r = opts.anchor.getBoundingClientRect();
-  const vv = window.visualViewport;
-  const vLeft = vv ? vv.offsetLeft : 0;
-  const vTop = vv ? vv.offsetTop : 0;
-  const vW = vv ? vv.width : window.innerWidth;
-  const vH = vv ? vv.height : window.innerHeight;
-  p.style.maxHeight = Math.min(520, Math.max(220, vH - 24)) + "px";
-  const w = p.offsetWidth, h = p.offsetHeight;
-  let left = Math.min(Math.max(vLeft + 8, r.left), vLeft + vW - w - 8);
-  let top = r.top - h - 10;
-  if (top < vTop + 8) top = Math.min(r.bottom + 10, vTop + vH - h - 8);
-  if (top < vTop + 8) top = vTop + 8;
-  p.style.left = left + "px";
-  p.style.top = top + "px";
+  if (window.UIKit && window.UIKit.positionPopover) {
+    window.UIKit.positionPopover(p, opts.anchor);
+  }
 }
 function closePicker() {
   $("pickerPopover").classList.remove("open");
@@ -2630,7 +1641,7 @@ function showCreating() {
   $("chatSub").textContent = "正在创建并发送";
   $("msgs").style.display = "block";
   $("msgList").innerHTML =
-    '<div class="msg system"><div class="bubble">⏳ MiMo Desktop 正在创建会话并发送…</div></div>';
+    `<div class="msg system"><div class="bubble"><span class="sysStatusRow">${window.UIKit ? window.UIKit.icon("loader") : ""}<span>MiMo Desktop 正在创建会话并发送…</span></span></div></div>`;
   $("inputBar").style.display = "flex";
   $("list").classList.add("hide");
   updateActiveItem(null);
@@ -2643,7 +1654,7 @@ function autoGrowHome() {
 homeInput.addEventListener("input", autoGrowHome);
 homeInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-    if (window.innerWidth <= 820 && navigator.maxTouchPoints > 0) return;
+    if (window.UIKit && window.UIKit.shouldEnterSend ? !window.UIKit.shouldEnterSend() : (window.innerWidth <= 820 && navigator.maxTouchPoints > 0)) return;
     e.preventDefault(); homeSend();
   }
 });
@@ -2691,7 +1702,8 @@ function setupUploader(opts) {
       fileIcon.style.display = "none";
     } else {
       thumb.style.display = "none";
-      fileIcon.textContent = getFileIcon(file.name);
+      if (typeof getFileBadgeHtml === "function") fileIcon.innerHTML = getFileBadgeHtml(file.name, true);
+      else fileIcon.textContent = getFileIcon(file.name);
       fileIcon.style.display = "inline-flex";
     }
     name.textContent = file.name;
@@ -2709,10 +1721,18 @@ function setupUploader(opts) {
     reader.onload = async () => {
       if (curSeq !== uploadSeq) return;
       try {
-        const res = await api("/api/upload", {
-          method: "POST",
-          body: { filename: file.name, data: reader.result }
-        });
+        const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 120000) : null;
+        let res;
+        try {
+          res = await api("/api/upload", {
+            method: "POST",
+            body: { filename: file.name, data: reader.result },
+            ...(ctrl ? { signal: ctrl.signal } : {})
+          });
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
         if (curSeq !== uploadSeq) return;
         if (res.ok) {
           state[stateProp] = {
@@ -2731,7 +1751,10 @@ function setupUploader(opts) {
         }
       } catch (err) {
         if (curSeq !== uploadSeq) return;
-        alert("附件上传失败：" + (err.message || err));
+        const msg = (err && err.name === "AbortError")
+          ? "上传超时，请检查网络或尝试更小的文件"
+          : (err && err.message) || String(err);
+        alert("附件上传失败：" + msg);
         clearAttach();
       }
     };
@@ -2806,5 +1829,6 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("./sw.js").catch(() => {});
 }
 </script>
+<script src="static/file-viewer.js?v=20261208e"></script>
 </body>
 </html>

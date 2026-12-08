@@ -8,6 +8,7 @@
 *.bak
 dsh-url.txt
 kimi-url.txt
+suite_state.json
 sessions_meta.json
 local_sessions/
 uploads/*

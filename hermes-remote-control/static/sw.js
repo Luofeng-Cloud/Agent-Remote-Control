@@ -1,7 +1,10 @@
-const CACHE_NAME = "hermes-remote-v6";
+const CACHE_NAME = "hermes-remote-v16";
 const STATIC_ASSETS = [
   "./static/marked.min.js?v=20261022b",
   "./static/purify.min.js?v=20261022b",
+  "./static/ui-theme.css?v=20261208e",
+  "./static/ui-enhance.js?v=20261208e",
+  "./static/file-viewer.js?v=20261208e",
   "./static/icon-192.png?v=20261207b",
   "./static/icon-512.png?v=20261207b",
   "./favicon.ico",
@@ -38,19 +41,25 @@ self.addEventListener("activate", (event) => {
   );
 });
 
-async function cacheFirstStatic(req) {
-  const cached = (await caches.match(req)) || (await caches.match(req, { ignoreSearch: true }));
-  if (cached) return cached;
-  try {
-    const resp = await fetch(req);
-    if (resp && resp.ok) {
-      const cache = await caches.open(CACHE_NAME);
-      cache.put(req, resp.clone()).catch(() => {});
+async function staleWhileRevalidateStatic(req, event) {
+  const cache = await caches.open(CACHE_NAME);
+  const cached = await cache.match(req);
+  const netPromise = fetch(req)
+    .then((resp) => {
+      if (resp && resp.ok) {
+        cache.put(req, resp.clone()).catch(() => {});
+      }
+      return resp;
+    })
+    .catch(() => null);
+  if (cached) {
+    if (event && typeof event.waitUntil === "function") {
+      event.waitUntil(netPromise);
     }
-    return resp;
-  } catch (_) {
-    return new Response("", { status: 504, statusText: "Gateway Timeout" });
+    return cached;
   }
+  const fresh = await netPromise;
+  return fresh || new Response("", { status: 504, statusText: "Gateway Timeout" });
 }
 
 self.addEventListener("fetch", (event) => {
@@ -70,7 +79,7 @@ self.addEventListener("fetch", (event) => {
 
   if (req.mode === "navigate" || accept.includes("text/html")) {
     event.respondWith(
-      fetch(req).catch(
+      fetch(req, { cache: "no-cache" }).catch(
         () =>
           new Response(OFFLINE_HTML, {
             status: 503,
@@ -86,7 +95,7 @@ self.addEventListener("fetch", (event) => {
     !url.pathname.endsWith("/sw.js") &&
     !url.pathname.endsWith("/manifest.webmanifest")
   ) {
-    event.respondWith(cacheFirstStatic(req));
+    event.respondWith(staleWhileRevalidateStatic(req, event));
     return;
   }
 });

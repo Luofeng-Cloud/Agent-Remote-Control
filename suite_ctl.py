@@ -12,14 +12,18 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 SUITE_DIR = Path(__file__).resolve().parent
 BASE_MIMO = SUITE_DIR
+STATE_FILE = SUITE_DIR / "suite_state.json"
+_STATE_LOCK = threading.Lock()
 DEFAULT_TAILSCALE_HOST = "your-node.ts.net"
 TASK_NAME = "Agent_Remote_Control_Autostart"
 MASTER_MUTEX_NAME = "Local\\AIWebSuite_MasterWatchdog"
@@ -255,8 +259,8 @@ def is_pid_expected(pid: int, expected_prefix: str) -> bool:
     return bool(img and img.lower().startswith(expected_prefix.lower()))
 
 
-def find_listening_pids(port: int) -> list[int]:
-    pids: list[int] = []
+def list_all_listening_pids() -> dict[int, list[int]]:
+    port_map: dict[int, list[int]] = {}
     try:
         r = subprocess.run(
             ["netstat", "-ano", "-p", "TCP"],
@@ -267,16 +271,109 @@ def find_listening_pids(port: int) -> list[int]:
             timeout=6,
             creationflags=CREATE_NO_WINDOW,
         )
-        pat = re.compile(rf":{port}\s+.*LISTENING\s+(\d+)\s*$", re.IGNORECASE)
+        pat = re.compile(r":(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$", re.IGNORECASE)
         for line in r.stdout.splitlines():
             m = pat.search(line)
             if m:
-                pid = int(m.group(1))
-                if pid > 0 and pid not in pids:
-                    pids.append(pid)
+                port = int(m.group(1))
+                pid = int(m.group(2))
+                if pid > 0:
+                    lst = port_map.setdefault(port, [])
+                    if pid not in lst:
+                        lst.append(pid)
     except Exception:
         pass
-    return pids
+    return port_map
+
+
+def find_listening_pids(port: int) -> list[int]:
+    return list_all_listening_pids().get(port, [])
+
+
+def read_suite_state() -> dict[str, Any]:
+    with _STATE_LOCK:
+        if not STATE_FILE.is_file():
+            return {"disabled": [], "maint_until": {}}
+        try:
+            raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return {"disabled": [], "maint_until": {}}
+            disabled = [str(x) for x in (raw.get("disabled") or []) if str(x) in SERVICES]
+            maint_raw = raw.get("maint_until") or {}
+            maint: dict[str, float] = {}
+            now = time.time()
+            if isinstance(maint_raw, dict):
+                for k, v in maint_raw.items():
+                    if str(k) in SERVICES:
+                        try:
+                            ts = float(v)
+                            if ts > now:
+                                maint[str(k)] = ts
+                        except (TypeError, ValueError):
+                            pass
+            return {"disabled": sorted(set(disabled)), "maint_until": maint}
+        except Exception:
+            return {"disabled": [], "maint_until": {}}
+
+
+def _write_suite_state_unlocked(state: dict[str, Any]) -> None:
+    try:
+        tmp = STATE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(STATE_FILE)
+    except OSError:
+        pass
+
+
+def update_suite_state(
+    *,
+    disable: list[str] | None = None,
+    enable: list[str] | None = None,
+    maint_keys: list[str] | None = None,
+    maint_seconds: float = 0.0,
+) -> dict[str, Any]:
+    with _STATE_LOCK:
+        cur: dict[str, Any] = {"disabled": [], "maint_until": {}}
+        if STATE_FILE.is_file():
+            try:
+                raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    cur["disabled"] = [str(x) for x in (raw.get("disabled") or []) if str(x) in SERVICES]
+                    if isinstance(raw.get("maint_until"), dict):
+                        cur["maint_until"] = {
+                            str(k): float(v)
+                            for k, v in raw["maint_until"].items()
+                            if str(k) in SERVICES
+                        }
+            except Exception:
+                pass
+        disabled_set = set(cur["disabled"])
+        for k in (disable or ()):
+            if k in SERVICES:
+                disabled_set.add(k)
+        for k in (enable or ()):
+            disabled_set.discard(k)
+        now = time.time()
+        maint: dict[str, float] = {k: v for k, v in cur["maint_until"].items() if v > now}
+        for k in (maint_keys or ()):
+            if k in SERVICES:
+                if maint_seconds > 0:
+                    maint[k] = now + maint_seconds
+                else:
+                    maint.pop(k, None)
+        out = {"disabled": sorted(disabled_set), "maint_until": maint}
+        _write_suite_state_unlocked(out)
+        return out
+
+
+def is_service_watchdog_suppressed(key: str, now: float | None = None) -> tuple[bool, str]:
+    st = read_suite_state()
+    if key in st["disabled"]:
+        return True, "disabled"
+    ts_now = time.time() if now is None else now
+    if st["maint_until"].get(key, 0.0) > ts_now:
+        return True, "maintenance"
+    return False, ""
 
 
 def kill_pid_tree(pid: int) -> bool:
@@ -360,12 +457,23 @@ def get_master_watchdog_pids() -> list[int]:
 def stop_per_project_watchdogs() -> int:
     """Stop legacy or redundant per-service watchdogs so only suite_watchdog runs."""
     pids = find_process_pids_by_match(
-        r"(hermes-web-remote|mimocode-web-remote|claude-web-remote|codex-web-remote|hermes-remote-control|mimocode-remote-control|claude-remote-control|codex-remote-control|DeepSeekHarness|KimiCode|deepseek-harness|kimi-code|deepseek-remote-control|kimi-remote-control)\\watchdog\.py"
+        r"(hermes-web-remote|mimocode-web-remote|claude-web-remote|codex-web-remote|hermes-remote-control|mimocode-remote-control|claude-remote-control|codex-remote-control|DeepSeekHarness|KimiCode|deepseek-remote-control|kimi-remote-control)\\watchdog\.py"
     )
     killed = 0
     for pid in pids:
         if is_pid_expected(pid, "python") and kill_pid_tree(pid):
             killed += 1
+    for svc in SERVICES.values():
+        wd_pid_file = svc["dir"] / "watchdog.pid"
+        if not wd_pid_file.is_file():
+            continue
+        try:
+            raw_pid = wd_pid_file.read_text(encoding="utf-8", errors="replace").strip()
+            pid_alive = raw_pid.isdigit() and is_pid_expected(int(raw_pid), "python")
+            if not pid_alive:
+                wd_pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
     return killed
 
 
@@ -393,18 +501,20 @@ def check_tailscale_route(key: str, serve_text: str, host: str) -> bool:
     port = get_service_port(key)
     target = f"http://127.0.0.1:{port}"
     if svc["serve_type"] == "path":
-        expected = f"|-- {svc['serve_path']}"
+        pat = re.compile(rf"^\|\-\-\s+{re.escape(svc['serve_path'])}\s+proxy\s+{re.escape(target)}(?:\s|$)")
         for line in serve_text.splitlines():
-            if expected in line and target in line:
+            if pat.search(line.strip()):
                 return True
         return False
     https_port = svc["serve_https_port"]
+    hdr_pat = re.compile(rf"^https://{re.escape(host)}:{https_port}(?:\s|$)")
+    route_pat = re.compile(rf"^\|\-\-\s+/\s+proxy\s+{re.escape(target)}(?:\s|$)")
     in_block = False
     for line in serve_text.splitlines():
         s = line.strip()
         if s.startswith("https://"):
-            in_block = f":{https_port}" in s and host in s
-        elif in_block and s.startswith("|-- /") and target in s:
+            in_block = bool(hdr_pat.search(s))
+        elif in_block and route_pat.search(s):
             return True
     return False
 
@@ -445,10 +555,8 @@ def spawn_detached(cmd: list[str], cwd: Path) -> None:
         escaped_args = " ".join('"' + a.replace('"', '\\"') + '"' for a in cmd)
         escaped_cwd = str(cwd).replace("'", "''")
         ps = (
-            "$startup = ([wmiclass]'Win32_ProcessStartup').CreateInstance(); "
-            "$startup.ShowWindow = 0; "
-            "$mc = [wmiclass]'Win32_Process'; "
-            f"$r = $mc.Create('{escaped_args.replace(chr(39), chr(39)*2)}', '{escaped_cwd}', $startup); "
+            "$startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }; "
+            f"$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = '{escaped_args.replace(chr(39), chr(39)*2)}'; CurrentDirectory = '{escaped_cwd}'; ProcessStartupInformation = $startup }}; "
             "if ($r.ReturnValue -ne 0) { exit $r.ReturnValue }"
         )
         r = subprocess.run(
@@ -490,7 +598,7 @@ def stop_service(key: str) -> bool:
                 creationflags=CREATE_NO_WINDOW,
             )
     else:
-        pid_file = d / "server.pid"
+        pid_file = d / svc.get("pid_file", "server.pid")
         if pid_file.is_file():
             try:
                 pid = int(pid_file.read_text(encoding="utf-8").strip())
@@ -515,7 +623,7 @@ def stop_service(key: str) -> bool:
     return not bool(find_listening_pids(port))
 
 
-def start_service(key: str, repair_ts: bool = True) -> tuple[bool, str]:
+def start_service(key: str, repair_ts: bool = True, skip_stop: bool = False) -> tuple[bool, str]:
     svc = SERVICES[key]
     d: Path = svc["dir"]
     if not d.is_dir():
@@ -527,32 +635,38 @@ def start_service(key: str, repair_ts: bool = True) -> tuple[bool, str]:
         return True, f"already running (HTTP {code})"
 
     # Ensure no broken/stuck listener occupies the port
-    stop_service(key)
+    if not skip_stop:
+        stop_service(key)
 
     if svc["kind"] == "runner":
         py_cli = resolve_python(windowed=False)
         runner = d / svc["entry"]
-        r = subprocess.run(
-            [py_cli, "-X", "utf8", str(runner), "--start"],
-            cwd=str(d),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            creationflags=CREATE_NO_WINDOW,
-        )
+        rc_info = ""
+        if os.environ.get("AI_SUITE_DETACH_WMI") == "1":
+            spawn_detached([py_cli, "-X", "utf8", str(runner), "--start"], cwd=d)
+        else:
+            r = subprocess.run(
+                [py_cli, "-X", "utf8", str(runner), "--start"],
+                cwd=str(d),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            rc_info = f" rc={r.returncode}: {r.stderr.strip()[:200]}"
         ok, code, _ = probe_service(key, timeout=2.5)
         if not ok:
-            # Poll briefly in case node finished binding slightly after
-            for _ in range(20):
+            # Poll in case node finished binding slightly after
+            for _ in range(36):
                 time.sleep(0.5)
                 ok, code, _ = probe_service(key, timeout=2.0)
                 if ok:
                     break
         if ok and repair_ts:
             repair_tailscale([key])
-        return ok, f"started (HTTP {code})" if ok else f"failed rc={r.returncode}: {r.stderr.strip()[:200]}"
+        return ok, f"started (HTTP {code})" if ok else f"failed{rc_info or ': timeout waiting for HTTP probe'}"
 
     py_win = resolve_python(windowed=True)
     server_py = d / svc["entry"]
@@ -607,13 +721,26 @@ def read_token_url_masked(url_file: Path, show_tokens: bool) -> str | None:
 
 
 def collect_status(show_tokens: bool = False) -> dict[str, Any]:
-    host = get_tailscale_host()
-    serve_text = read_tailscale_serve_status()
+    suite_state = read_suite_state()
+    disabled_set = set(suite_state.get("disabled") or [])
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        f_host = ex.submit(get_tailscale_host)
+        f_serve = ex.submit(read_tailscale_serve_status)
+        f_ports = ex.submit(list_all_listening_pids)
+        f_wd_pids = ex.submit(get_master_watchdog_pids)
+        f_probes = {k: ex.submit(probe_service, k, 2.0) for k in SERVICES}
+
+        host = f_host.result()
+        serve_text = f_serve.result()
+        port_map = f_ports.result()
+        wd_pids = f_wd_pids.result()
+        probes = {k: fut.result() for k, fut in f_probes.items()}
+
     items = []
     for key, svc in SERVICES.items():
         port = get_service_port(key)
-        ok, code, body = probe_service(key, timeout=2.0)
-        pids = find_listening_pids(port)
+        ok, code, body = probes[key]
+        pids = port_map.get(port, [])
         ts_ok = check_tailscale_route(key, serve_text, host)
         clean_url = svc["url_tpl"].format(host=host)
         token_url = None
@@ -632,6 +759,7 @@ def collect_status(show_tokens: bool = False) -> dict[str, Any]:
             "http_code": code,
             "pids": pids,
             "tailscale_ok": ts_ok,
+            "watchdog_disabled": key in disabled_set,
             "url": clean_url,
             "token_url": token_url,
             "local_token_url": local_token_url,
@@ -640,7 +768,7 @@ def collect_status(show_tokens: bool = False) -> dict[str, Any]:
     return {
         "tailscale_host": host,
         "master_watchdog_running": is_master_watchdog_running(),
-        "master_watchdog_pids": get_master_watchdog_pids(),
+        "master_watchdog_pids": wd_pids,
         "services": items,
     }
 
@@ -652,7 +780,12 @@ def print_status(st: dict[str, Any]) -> None:
     print(f"{'Key':<8} {'Service':<18} {'Port':<6} {'Health':<11} {'PIDs':<12} {'Tailscale':<10} {'URL'}")
     print("-" * 102)
     for it in st["services"]:
-        h = f"OK ({it['http_code']})" if it["healthy"] else f"DOWN ({it['http_code'] or '-'})"
+        if it["healthy"]:
+            h = f"OK ({it['http_code']})"
+        elif it.get("watchdog_disabled"):
+            h = "PAUSED"
+        else:
+            h = f"DOWN ({it['http_code'] or '-'})"
         pids = ",".join(str(p) for p in it["pids"]) or "-"
         ts = "OK" if it["tailscale_ok"] else "MISSING"
         print(f"{it['key']:<8} {it['label']:<18} {it['port']:<6} {h:<11} {pids:<12} {ts:<10} {it['url']}")
@@ -759,31 +892,76 @@ def main() -> int:
     if args.cmd == "stop":
         if args.target == "all":
             k = stop_watchdog()
+            update_suite_state(enable=targets, maint_keys=targets, maint_seconds=0.0)
             print(f"Stopped watchdogs: {k}")
+        else:
+            update_suite_state(disable=targets, maint_keys=targets, maint_seconds=0.0)
+        if len(targets) > 1:
+            with ThreadPoolExecutor(max_workers=len(targets)) as ex:
+                futs = {t: ex.submit(stop_service, t) for t in targets}
+                results = {t: futs[t].result() for t in targets}
+        else:
+            results = {t: stop_service(t) for t in targets}
         for t in targets:
-            ok = stop_service(t)
-            print(f"stop {t}: {'OK' if ok else 'PORT STILL BUSY'}")
+            suffix = " (watchdog paused)" if args.target != "all" else ""
+            print(f"stop {t}: {'OK' if results[t] else 'PORT STILL BUSY'}{suffix}")
         return 0
 
     if args.cmd == "restart":
+        all_ok = True
         if args.target == "all":
             stop_watchdog()
-        for t in targets:
-            stop_service(t)
-            ok, msg = start_service(t, repair_ts=True)
-            print(f"restart {t}: {'OK' if ok else 'FAIL'} - {msg}")
+        update_suite_state(enable=targets, maint_keys=targets, maint_seconds=60.0)
+        try:
+            def _do_restart(key: str) -> tuple[bool, str]:
+                stop_service(key)
+                return start_service(key, repair_ts=False, skip_stop=True)
+
+            if len(targets) > 1:
+                with ThreadPoolExecutor(max_workers=len(targets)) as ex:
+                    futs = {t: ex.submit(_do_restart, t) for t in targets}
+                    results = {t: futs[t].result() for t in targets}
+            else:
+                results = {t: _do_restart(t) for t in targets}
+
+            started_keys = [t for t in targets if results[t][0]]
+            if started_keys:
+                repair_tailscale(started_keys)
+            for t in targets:
+                ok, msg = results[t]
+                print(f"restart {t}: {'OK' if ok else 'FAIL'} - {msg}")
+                if not ok:
+                    all_ok = False
+        finally:
+            update_suite_state(maint_keys=targets, maint_seconds=0.0)
         if args.target == "all" and not args.no_watchdog:
             wok, wmsg = start_watchdog()
             print(f"watchdog: {'OK' if wok else 'FAIL'} - {wmsg}")
-        return 0
+            if not wok:
+                all_ok = False
+        return 0 if all_ok else 1
 
     if args.cmd == "start":
         all_ok = True
-        for t in targets:
-            ok, msg = start_service(t, repair_ts=True)
-            print(f"start {t}: {'OK' if ok else 'FAIL'} - {msg}")
-            if not ok:
-                all_ok = False
+        update_suite_state(enable=targets, maint_keys=targets, maint_seconds=60.0)
+        try:
+            if len(targets) > 1:
+                with ThreadPoolExecutor(max_workers=len(targets)) as ex:
+                    futs = {t: ex.submit(start_service, t, False) for t in targets}
+                    results = {t: futs[t].result() for t in targets}
+            else:
+                results = {t: start_service(t, repair_ts=False) for t in targets}
+
+            started_keys = [t for t in targets if results[t][0]]
+            if started_keys:
+                repair_tailscale(started_keys)
+            for t in targets:
+                ok, msg = results[t]
+                print(f"start {t}: {'OK' if ok else 'FAIL'} - {msg}")
+                if not ok:
+                    all_ok = False
+        finally:
+            update_suite_state(maint_keys=targets, maint_seconds=0.0)
         if not args.no_watchdog:
             wok, wmsg = start_watchdog()
             print(f"watchdog: {'OK' if wok else 'FAIL'} - {wmsg}")
