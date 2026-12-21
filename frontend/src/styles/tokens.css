@@ -1,0 +1,168 @@
+/* ==========================================================================
+   ARC 2.1 Design Tokens — Codex/OpenCode Structure × Claude Warm Surfaces
+   Strict 2 font families & 3 body type steps (>= 13px)
+   ========================================================================== */
+
+:root {
+  color-scheme: light dark;
+
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, "Courier New", monospace;
+
+  /* Strict 3-size body scale */
+  --text-sm: 0.8125rem;   /* 13px */
+  --text-base: 0.90625rem; /* 14.5px */
+  --text-lg: 1rem;        /* 16px */
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --app-h: 100dvh;
+  --kb-offset: 0px;
+
+  /* Warm light/dark surface tokens using light-dark() */
+  --bg: light-dark(#faf9f6, #151513);
+  --sidebar: light-dark(#f3f1ec, #1b1b18);
+  --surface: light-dark(#ffffff, #21211d);
+  --surface-subtle: light-dark(#ece9e2, #292924);
+  --surface-hover: light-dark(#e5e1d8, #32322c);
+  --user-bubble: light-dark(#ece8de, #282722);
+
+  --fg: light-dark(#1c1b18, #f2f0ea);
+  --fg-muted: light-dark(#66635c, #9c988f);
+  --fg-faint: light-dark(#8b877e, #6f6c64);
+
+  --border: light-dark(rgba(28, 27, 24, 0.09), rgba(242, 240, 234, 0.09));
+  --border-strong: light-dark(rgba(28, 27, 24, 0.17), rgba(242, 240, 234, 0.17));
+
+  /* Default Agent Accent (Hermes Indigo) */
+  --accent-light: #4f6ef7;
+  --accent-dark: #6e8bff;
+  --accent: light-dark(var(--accent-light), var(--accent-dark));
+  --accent-fg: #ffffff;
+  --accent-soft: light-dark(rgba(79, 110, 247, 0.11), rgba(110, 139, 255, 0.16));
+
+  /* Semantic Status */
+  --ok: light-dark(#157f4b, #36c97f);
+  --ok-soft: light-dark(rgba(21, 127, 75, 0.11), rgba(54, 201, 127, 0.15));
+  --danger: light-dark(#c63838, #f06565);
+  --danger-soft: light-dark(rgba(198, 56, 56, 0.1), rgba(240, 101, 101, 0.15));
+  --warn: light-dark(#a16207, #eab308);
+  --warn-soft: light-dark(rgba(161, 98, 7, 0.11), rgba(234, 179, 8, 0.14));
+
+  --code-bg: light-dark(#f4f2ec, #11110f);
+  --code-head: light-dark(#eae7df, #1b1b18);
+
+  --diff-add-bg: light-dark(rgba(21, 127, 75, 0.1), rgba(54, 201, 127, 0.14));
+  --diff-add-fg: light-dark(#11693d, #6ee7a8);
+  --diff-del-bg: light-dark(rgba(198, 56, 56, 0.1), rgba(240, 101, 101, 0.14));
+  --diff-del-fg: light-dark(#a82828, #fca5a5);
+  --diff-hunk-bg: light-dark(rgba(79, 110, 247, 0.08), rgba(110, 139, 255, 0.11));
+  --diff-hunk-fg: light-dark(#3b56cc, #9cb0ff);
+
+  --shadow-popover: light-dark(
+    0 12px 32px rgba(28, 27, 24, 0.12), 0 0 0 1px rgba(28, 27, 24, 0.08),
+    0 16px 40px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(242, 240, 234, 0.09)
+  );
+
+  --scrollbar-thumb: light-dark(rgba(28, 27, 24, 0.16), rgba(242, 240, 234, 0.14));
+  --scrollbar-track: transparent;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  accent-color: var(--accent);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}
+
+/* Fallback for browsers without light-dark() or :has() */
+@supports not (color: light-dark(white, black)) {
+  :root {
+    --bg: #faf9f6;
+    --sidebar: #f3f1ec;
+    --surface: #ffffff;
+    --surface-subtle: #ece9e2;
+    --surface-hover: #e5e1d8;
+    --user-bubble: #ece8de;
+    --fg: #1c1b18;
+    --fg-muted: #66635c;
+    --fg-faint: #8b877e;
+    --border: rgba(28, 27, 24, 0.09);
+    --border-strong: rgba(28, 27, 24, 0.17);
+    --code-bg: #f4f2ec;
+    --code-head: #eae7df;
+    --accent: var(--accent-light);
+    --scrollbar-thumb: rgba(28, 27, 24, 0.16);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme-override="light"]) {
+      --bg: #151513;
+      --sidebar: #1b1b18;
+      --surface: #21211d;
+      --surface-subtle: #292924;
+      --surface-hover: #32322c;
+      --user-bubble: #282722;
+      --fg: #f2f0ea;
+      --fg-muted: #9c988f;
+      --fg-faint: #6f6c64;
+      --border: rgba(242, 240, 234, 0.09);
+      --border-strong: rgba(242, 240, 234, 0.17);
+      --code-bg: #11110f;
+      --code-head: #1b1b18;
+      --accent: var(--accent-dark);
+      --scrollbar-thumb: rgba(242, 240, 234, 0.14);
+    }
+  }
+  html[data-theme-override="dark"] {
+    --bg: #151513;
+    --sidebar: #1b1b18;
+    --surface: #21211d;
+    --surface-subtle: #292924;
+    --surface-hover: #32322c;
+    --user-bubble: #282722;
+    --fg: #f2f0ea;
+    --fg-muted: #9c988f;
+    --fg-faint: #6f6c64;
+    --border: rgba(242, 240, 234, 0.09);
+    --border-strong: rgba(242, 240, 234, 0.17);
+    --code-bg: #11110f;
+    --code-head: #1b1b18;
+    --accent: var(--accent-dark);
+    --scrollbar-thumb: rgba(242, 240, 234, 0.14);
+  }
+}
+
+/* Per-agent brand accents */
+html[data-agent="hermes"] {
+  --accent-light: #4f6ef7;
+  --accent-dark: #6e8bff;
+  --accent-soft: light-dark(rgba(79, 110, 247, 0.11), rgba(110, 139, 255, 0.16));
+}
+html[data-agent="claude"] {
+  --accent-light: #c96442;
+  --accent-dark: #df7e5c;
+  --accent-soft: light-dark(rgba(201, 100, 66, 0.12), rgba(223, 126, 92, 0.16));
+}
+html[data-agent="codex"] {
+  --accent-light: #139b73;
+  --accent-dark: #2fc296;
+  --accent-soft: light-dark(rgba(19, 155, 115, 0.12), rgba(47, 194, 150, 0.16));
+}
+html[data-agent="mimo"] {
+  --accent-light: #e86314;
+  --accent-dark: #ff843b;
+  --accent-soft: light-dark(rgba(232, 99, 20, 0.12), rgba(255, 132, 59, 0.16));
+}
+html[data-agent="kimi"] {
+  --accent-light: #1d7cf2;
+  --accent-dark: #4d9eff;
+  --accent-soft: light-dark(rgba(29, 124, 242, 0.12), rgba(77, 158, 255, 0.16));
+}
+
+@supports not (scrollbar-color: auto) {
+  * { scrollbar-width: auto; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 999px; }
+}

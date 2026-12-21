@@ -1,29 +1,23 @@
-# Secrets & local runtime state
+# Secrets & local runtime configs
 .env
-.env.*
-!.env.example
+.env.tmp
+*-url.txt
+
+# Runtime state, logs, PIDs & metadata
 *.log
 *.log.*
 *.pid
-*.bak
-dsh-url.txt
-kimi-url.txt
-suite_state.json
-sessions_meta.json
-local_sessions/
+*.lock
+data/
+
+# Uploaded user files (keep directory placeholder)
 uploads/*
 !uploads/.gitkeep
 
-# Python & Node deps / caches
+# Dependencies & caches
 __pycache__/
 *.py[cod]
-*$py.class
+*.tsbuildinfo
 .venv/
 venv/
 node_modules/
-package-lock.json
-
-# OS / Build artifacts
-.DS_Store
-Thumbs.db
-*.zip
