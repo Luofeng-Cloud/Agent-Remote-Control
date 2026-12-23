@@ -26,7 +26,8 @@ MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 UPLOADS_TTL = 7 * 24 * 3600
 
 _ALLOWED_FILES_LOCK = threading.Lock()
-_SESSION_ALLOWED_FILES: set[str] = set()
+_MAX_ALLOWED_FILES = 5000
+_SESSION_ALLOWED_FILES: dict[str, None] = {}
 
 
 def register_allowed_files(paths: list[str]) -> None:
@@ -39,9 +40,11 @@ def register_allowed_files(paths: list[str]) -> None:
                 continue
             try:
                 rp = str(Path(norm).resolve())
-                _SESSION_ALLOWED_FILES.add(os.path.normcase(rp))
+                _SESSION_ALLOWED_FILES[os.path.normcase(rp)] = None
             except OSError:
                 continue
+        while len(_SESSION_ALLOWED_FILES) > _MAX_ALLOWED_FILES:
+            _SESSION_ALLOWED_FILES.pop(next(iter(_SESSION_ALLOWED_FILES)))
 
 
 def prune_old_uploads(uploads_dir: Path) -> None:
@@ -157,7 +160,8 @@ def serve_file(
         handler.end_headers()
         return
 
-    disp_type = "attachment" if download == "1" else "inline"
+    is_active_content = fp.suffix.lower() in {".html", ".htm", ".svg"}
+    disp_type = "attachment" if (download == "1" or is_active_content) else "inline"
     encoded_name = urllib.parse.quote(fp.name)
     disp = f"{disp_type}; filename*=UTF-8''{encoded_name}"
 
@@ -175,6 +179,9 @@ def serve_file(
     handler.send_header("Accept-Ranges", "bytes")
     handler.send_header("Content-Type", mime)
     handler.send_header("Content-Disposition", disp)
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    if is_active_content:
+        handler.send_header("Content-Security-Policy", "sandbox")
     handler.send_header("Cache-Control", "private, max-age=300")
     handler.end_headers()
 

@@ -15,11 +15,22 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .base import BaseAdapter
+from .base import BaseAdapter, stat_sig
 from shared.events import EVENT_BUS
 from shared.files import register_allowed_files
 from shared.paths import build_file_entry, extract_files_from_value, extract_paths_from_text
-from shared.proc import atomic_write_json, kill_proc_tree, parse_env_file, parse_extra_roots, read_json_safe
+from shared.proc import (
+    atomic_write_json,
+    close_proc_pipes,
+    kill_proc_tree,
+    parse_env_file,
+    parse_extra_roots,
+    popen_extra_kwargs,
+    prune_dict_fifo,
+    prune_jobs_dict,
+    read_json_safe,
+)
+from shared.rewind import atomic_write_lines, backup_file
 
 ARC2_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_ENV = ARC2_ROOT / ".env"
@@ -47,6 +58,7 @@ _SESSION_JOB: dict[str, str] = {}
 _QUEUED: list[dict[str, Any]] = []
 _SESSION_CACHE: dict[str, tuple[int, int, dict[str, Any], list[dict[str, Any]]]] = {}
 _LIVE_BUFFERS: dict[str, dict[str, Any]] = {}
+_SID_PATH_CACHE: dict[str, Path] = {}
 
 
 def _default_cwd() -> str:
@@ -209,7 +221,7 @@ def _parse_session_jsonl(path: Path) -> tuple[dict[str, Any], list[dict[str, Any
     except OSError:
         return {}, []
 
-    for line in lines:
+    for line_idx, line in enumerate(lines):
         line = line.strip()
         if not line:
             continue
@@ -306,7 +318,7 @@ def _parse_session_jsonl(path: Path) -> tuple[dict[str, Any], list[dict[str, Any
                 first_user = body_txt.splitlines()[0][:60]
             if body_txt or files:
                 idx += 1
-                raw_msgs.append({"id": idx, "role": "user", "content": body_txt, "files": files, "timestamp": ts or None})
+                raw_msgs.append({"id": idx, "role": "user", "content": body_txt, "files": files, "timestamp": ts or None, "rewind_token": f"line:{line_idx}"})
             for to in t_outs:
                 idx += 1
                 raw_msgs.append({"id": idx, "role": "tool", "tool_name": "tool_result", "content": to["content"][:5000], "is_error": to["is_error"]})
@@ -326,9 +338,8 @@ def _parse_session_jsonl(path: Path) -> tuple[dict[str, Any], list[dict[str, Any
         "last_activity_at": updated_at, "message_count": len(raw_msgs),
     }
     with _CACHE_LOCK:
-        if len(_SESSION_CACHE) > 300:
-            _SESSION_CACHE.clear()
         _SESSION_CACHE[key] = (sig[0], sig[1], meta_out, raw_msgs)
+        prune_dict_fifo(_SESSION_CACHE, max_size=100)
     return meta_out, raw_msgs
 
 
@@ -352,6 +363,7 @@ class ClaudeAdapter(BaseAdapter):
             "rename": True,
             "archive": True,
             "pin": True,
+            "rewind": True,
             "upload_file": True,
             "upload_image": True,
             "permission_modes": ["bypassPermissions", "acceptEdits", "default", "plan"],
@@ -465,16 +477,35 @@ class ClaudeAdapter(BaseAdapter):
             return 404, {"error": "会话不存在"}
 
         out_msgs = list(msgs)
+        total_user_turns = sum(1 for m in msgs if m.get("role") == "user")
         live = _LIVE_BUFFERS.get(sid)
         if live and (live.get("content") or live.get("reasoning")):
-            out_msgs.append({
-                "id": len(out_msgs) + 1,
-                "role": "assistant",
-                "content": live.get("content") or "",
-                "reasoning": live.get("reasoning") or None,
-                "streaming": True,
-                "files": [],
-            })
+            live_content = str(live.get("content") or "").strip()
+            live_reason = str(live.get("reasoning") or "").strip()
+            already_persisted = False
+            for m in reversed(out_msgs):
+                if m.get("role") == "user":
+                    break
+                if m.get("role") == "assistant":
+                    mc = str(m.get("content") or "").strip()
+                    mr = str(m.get("reasoning") or "").strip()
+                    if (not live_content or live_content in mc or mc in live_content) and (
+                        not live_reason or live_reason in mr or mr in live_reason
+                    ):
+                        already_persisted = True
+                    break
+            if not already_persisted:
+                out_msgs.append({
+                    "id": len(out_msgs) + 1,
+                    "role": "assistant",
+                    "content": live_content,
+                    "reasoning": live_reason or None,
+                    "streaming": True,
+                    "files": [],
+                })
+        sliced_msgs = out_msgs[-250:]
+        visible_users = sum(1 for m in sliced_msgs if m.get("role") == "user")
+        user_turn_offset = max(0, total_user_turns - visible_users)
         with _JOBS_LOCK:
             active_jid = _SESSION_JOB.get(sid)
         return 200, {
@@ -488,11 +519,75 @@ class ClaudeAdapter(BaseAdapter):
                 "git_branch": m_info.get("git_branch") or "",
                 "permission_mode": ov.get("permission_mode") or _cfg("CLAUDE_PERMISSION_MODE", "bypassPermissions"),
                 "message_count": len(out_msgs),
+                "user_turn_offset": user_turn_offset,
                 "active_job_id": active_jid,
                 "status": "running" if active_jid else "idle",
             },
-            "messages": out_msgs[-250:],
+            "messages": sliced_msgs,
         }
+
+    def count_user_turns(self, sid: str) -> int | None:
+        fp = self._find_session_file(sid)
+        if not fp:
+            ov = self._load_meta().get(sid)
+            return 0 if ov else None
+        m_info, msgs = _parse_session_jsonl(fp)
+        if not m_info:
+            return None
+        return sum(1 for m in msgs if m.get("role") == "user")
+
+    def rewind_session(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if sid in self.active_session_ids():
+            return 409, {"error": "当前会话正在运行，请先停止后再撤回"}
+        fp = self._find_session_file(sid)
+        if not fp or not fp.is_file():
+            return 404, {"error": "会话记录文件不存在"}
+        token = str(body.get("rewind_token") or "").strip()
+        m = re.fullmatch(r"line:(\d+)", token)
+        if not m:
+            return 400, {"error": "无效的撤回定位信息"}
+        cut_idx = int(m.group(1))
+        try:
+            lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            return 500, {"error": f"读取会话文件失败：{exc}"}
+        if cut_idx < 0 or cut_idx >= len(lines):
+            return 400, {"error": "撤回位置超出会话记录范围"}
+        try:
+            obj = json.loads(lines[cut_idx].strip())
+        except Exception:
+            return 400, {"error": "目标消息记录损坏，无法撤回"}
+        if not isinstance(obj, dict) or (
+            obj.get("type") != "user"
+            and not (isinstance(obj.get("message"), dict) and obj["message"].get("role") == "user")
+        ):
+            return 400, {"error": "目标位置不是用户消息"}
+        restored_text = ""
+        message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+        content_raw = message.get("content")
+        if isinstance(content_raw, str):
+            restored_text = _clean_user_prompt(content_raw)
+        elif isinstance(content_raw, list):
+            parts = []
+            for blk in content_raw:
+                if isinstance(blk, dict) and blk.get("type") == "text":
+                    t = _clean_user_prompt(str(blk.get("text") or ""))
+                    if t:
+                        parts.append(t)
+            restored_text = "\n\n".join(parts).strip()
+        if not restored_text:
+            restored_text = str(body.get("fallback_text") or "")
+        if backup_file("claude", sid, fp) is None:
+            return 500, {"error": "撤回前备份会话文件失败，已中止撤回操作"}
+        try:
+            atomic_write_lines(fp, lines[:cut_idx])
+        except OSError as exc:
+            return 500, {"error": f"写回会话文件失败：{exc}"}
+        with _CACHE_LOCK:
+            _SESSION_CACHE.pop(str(fp), None)
+            _SID_PATH_CACHE.pop(sid, None)
+        self._update_meta(sid, updated_at=time.time())
+        return 200, {"ok": True, "text": restored_text, "removed_lines": len(lines) - cut_idx}
 
     def get_job(self, jid: str) -> tuple[int, dict[str, Any]]:
         with _JOBS_LOCK:
@@ -560,12 +655,24 @@ class ClaudeAdapter(BaseAdapter):
         timeout_sec = int(_cfg("ARC2_JOB_TIMEOUT", "900") or "900")
         timer = None
         try:
+            with _JOBS_LOCK:
+                if (_JOBS.get(job_id) or {}).get("aborted"):
+                    _JOBS[job_id]["status"] = "done"
+                    _LIVE_BUFFERS.pop(target_sid, None)
+                    return
             proc = subprocess.Popen(
                 cmd, cwd=run_cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                creationflags=0x08000000 if os.name == "nt" else 0,
+                **popen_extra_kwargs(),
             )
             with _JOBS_LOCK:
                 _JOBS[job_id]["pid"] = proc.pid
+                early_abort = bool((_JOBS.get(job_id) or {}).get("aborted"))
+            if early_abort:
+                kill_proc_tree(proc.pid)
+                proc.wait()
+                with _JOBS_LOCK:
+                    _JOBS[job_id]["status"] = "done"
+                return
 
             timer = threading.Timer(timeout_sec, lambda: kill_proc_tree(proc.pid))
             timer.daemon = True
@@ -621,6 +728,10 @@ class ClaudeAdapter(BaseAdapter):
                     elif et == "assistant":
                         EVENT_BUS.publish(sess_chan, "session_updated", {"session_id": target_sid})
 
+            with _JOBS_LOCK:
+                aborted_now = bool((_JOBS.get(job_id) or {}).get("aborted"))
+            if aborted_now and proc.poll() is None:
+                kill_proc_tree(proc.pid)
             rc = proc.wait()
             final_status = "done"
             final_error = None
@@ -648,6 +759,7 @@ class ClaudeAdapter(BaseAdapter):
         finally:
             if timer:
                 timer.cancel()
+            close_proc_pipes(proc)
             _LIVE_BUFFERS.pop(target_sid, None)
             end_status = "idle"
             with _JOBS_LOCK:
@@ -666,6 +778,7 @@ class ClaudeAdapter(BaseAdapter):
 
     def _enqueue(self, sid: str, text: str, is_new: bool = False, **kw: Any) -> tuple[int, dict[str, Any]]:
         with _JOBS_LOCK:
+            prune_jobs_dict(_JOBS)
             if not is_new and sid in _SESSION_JOB:
                 return 409, {"error": "当前会话仍有任务正在运行，请稍候或先点击停止"}
             jid = secrets.token_hex(8)
@@ -715,6 +828,18 @@ class ClaudeAdapter(BaseAdapter):
         if pid:
             kill_proc_tree(pid)
         return 200, {"ok": True, "aborted": bool(jid)}
+
+    def abort_job(self, jid: str) -> tuple[int, dict[str, Any]]:
+        pid = None
+        with _JOBS_LOCK:
+            job = _JOBS.get(jid)
+            found = bool(job)
+            if job:
+                job["aborted"] = True
+                pid = job.get("pid")
+        if pid:
+            kill_proc_tree(pid)
+        return 200, {"ok": True, "aborted": found}
 
     def rename_session(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         title = str(body.get("title") or "").strip()[:80]
@@ -854,3 +979,45 @@ class ClaudeAdapter(BaseAdapter):
             _add(str(p))
         _add(str(Path.home()))
         return 200, {"workspaces": dirs[:30], "default": _default_cwd()}
+
+    def session_fingerprint(self, sid: str) -> Any:
+        try:
+            with _CACHE_LOCK:
+                fp = _SID_PATH_CACHE.get(sid)
+            if fp is None or not fp.is_file():
+                fp = self._find_session_file(sid)
+                if fp is not None:
+                    with _CACHE_LOCK:
+                        _SID_PATH_CACHE[sid] = fp
+                        prune_dict_fifo(_SID_PATH_CACHE, max_size=200)
+            return (stat_sig(fp), stat_sig(META_FILE))
+        except Exception:
+            return None
+
+    def sessions_fingerprint(self) -> Any:
+        try:
+            if not PROJECTS_DIR.is_dir():
+                return (0, 0, 0, stat_sig(META_FILE))
+            count = 0
+            max_mtime = 0
+            total_size = 0
+            with os.scandir(PROJECTS_DIR) as it:
+                for entry in it:
+                    if entry.is_dir():
+                        try:
+                            with os.scandir(entry.path) as sub:
+                                for f in sub:
+                                    if f.name.endswith(".jsonl") and f.is_file():
+                                        try:
+                                            st = f.stat()
+                                            count += 1
+                                            if st.st_mtime_ns > max_mtime:
+                                                max_mtime = st.st_mtime_ns
+                                            total_size += st.st_size
+                                        except OSError:
+                                            pass
+                        except OSError:
+                            pass
+            return (count, max_mtime, total_size, stat_sig(META_FILE))
+        except Exception:
+            return None

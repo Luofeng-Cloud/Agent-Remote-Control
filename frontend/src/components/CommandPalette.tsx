@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { FolderTree, Monitor, Moon, Plus, Search, Sun } from 'lucide-react';
+import { FolderTree, MessageSquare, Monitor, Moon, Plus, Search, Sun, X } from 'lucide-react';
 import type { AgentId, AgentMeta, ColorSchemeMode, SessionSummary } from '../types';
 
 interface CommandPaletteProps {
@@ -20,6 +20,7 @@ interface PaletteAction {
   label: string;
   hint: string;
   icon: 'plus' | 'theme' | 'drawer' | 'agent' | 'session';
+  agentIcon?: string;
   disabled?: boolean;
   run: () => void;
 }
@@ -37,13 +38,16 @@ export function CommandPalette({
   onToggleDrawer,
 }: CommandPaletteProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
   const [query, setQuery] = useState('');
+  const [selectedIdx, setSelectedIdx] = useState(0);
 
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
     if (open && !dlg.open) {
       setQuery('');
+      setSelectedIdx(0);
       dlg.showModal();
     } else if (!open && dlg.open) {
       dlg.close();
@@ -94,6 +98,7 @@ export function CommandPalette({
           label: `切换至 ${ag.label}`,
           hint: badge,
           icon: 'agent',
+          agentIcon: ag.icon,
           disabled: !isReady,
           run: () => {
             if (isReady) onSwitchAgent(ag.id);
@@ -115,13 +120,54 @@ export function CommandPalette({
     return base.filter((a) => a.label.toLowerCase().includes(q) || a.hint.toLowerCase().includes(q)).slice(0, 20);
   }, [query, isMulti, agents, sessions, onNewChat, onToggleDrawer, onSetTheme, onSwitchAgent, onSelectSession]);
 
+  useEffect(() => {
+    const firstEnabled = actions.findIndex((a) => !a.disabled);
+    setSelectedIdx(firstEnabled >= 0 ? firstEnabled : 0);
+  }, [query, open, actions.length]);
+
+  const moveSelection = (delta: 1 | -1) => {
+    if (actions.length === 0) return;
+    let next = selectedIdx;
+    for (let step = 0; step < actions.length; step++) {
+      next = (next + delta + actions.length) % actions.length;
+      if (!actions[next]?.disabled) {
+        setSelectedIdx(next);
+        const btn = listRef.current?.children[next] as HTMLElement | undefined;
+        btn?.scrollIntoView({ block: 'nearest' });
+        return;
+      }
+    }
+  };
+
+  const runItem = (item: PaletteAction | undefined) => {
+    if (!item || item.disabled) return;
+    onClose();
+    item.run();
+  };
+
   return (
     <dialog
       ref={dialogRef}
       className="cmd-dialog"
       aria-label="命令面板"
+      aria-modal="true"
       {...({ closedby: 'any' } as Record<string, string>)}
       onClose={onClose}
+      onKeyDown={(e) => {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          moveSelection(1);
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          moveSelection(-1);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          onClose();
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          runItem(actions[selectedIdx]);
+        }
+      }}
     >
       <div className="cmd-search-row">
         <Search size={16} style={{ color: 'var(--fg-muted)' }} />
@@ -132,27 +178,66 @@ export function CommandPalette({
           placeholder="搜索会话、切换 Agent 或执行操作..."
           value={query}
           onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              onClose();
+            }
+          }}
         />
+        {query ? (
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ width: 24, height: 24 }}
+            aria-label="清除搜索"
+            onClick={() => setQuery('')}
+          >
+            <X size={14} />
+          </button>
+        ) : null}
       </div>
-      <div className="cmd-list">
-        {actions.map((item) => (
+      <div className="cmd-list" ref={listRef}>
+        {actions.length === 0 ? (
+          <div className="cmd-empty">暂无匹配结果</div>
+        ) : null}
+        {actions.map((item, idx) => (
           <button
             key={item.id}
             type="button"
-            className={`cmd-item${item.disabled ? ' disabled' : ''}`}
+            className={`cmd-item${item.disabled ? ' disabled' : ''}${idx === selectedIdx && !item.disabled ? ' selected' : ''}`}
             aria-disabled={item.disabled || undefined}
-            onClick={() => {
-              if (item.disabled) return;
-              onClose();
-              item.run();
+            onMouseMove={() => {
+              if (!item.disabled && selectedIdx !== idx) setSelectedIdx(idx);
             }}
+            onClick={() => runItem(item)}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
-              {item.icon === 'plus' ? <Plus size={14} /> : null}
-              {item.icon === 'drawer' ? <FolderTree size={14} /> : null}
+              {item.icon === 'plus' ? <Plus size={14} style={{ flexShrink: 0 }} /> : null}
+              {item.icon === 'drawer' ? <FolderTree size={14} style={{ flexShrink: 0 }} /> : null}
               {item.icon === 'theme' ? (
-                item.id.endsWith('light') ? <Sun size={14} /> : item.id.endsWith('dark') ? <Moon size={14} /> : <Monitor size={14} />
+                item.id.endsWith('light') ? (
+                  <Sun size={14} style={{ flexShrink: 0 }} />
+                ) : item.id.endsWith('dark') ? (
+                  <Moon size={14} style={{ flexShrink: 0 }} />
+                ) : (
+                  <Monitor size={14} style={{ flexShrink: 0 }} />
+                )
               ) : null}
+              {item.icon === 'agent' ? (
+                item.agentIcon ? (
+                  <img
+                    src={item.agentIcon}
+                    alt=""
+                    width={14}
+                    height={14}
+                    style={{ borderRadius: 3, flexShrink: 0, objectFit: 'cover' }}
+                  />
+                ) : (
+                  <span style={{ width: 14, height: 14, flexShrink: 0 }} />
+                )
+              ) : null}
+              {item.icon === 'session' ? <MessageSquare size={14} style={{ flexShrink: 0 }} /> : null}
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {item.label}
               </span>

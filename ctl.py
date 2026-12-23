@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -19,7 +20,7 @@ from typing import Any
 APP_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(APP_DIR))
 
-from shared.auth import describe_credentials, generate_strong_password, load_credentials  # noqa: E402
+from shared.auth import DEFAULT_WEB_PASSWORD, DEFAULT_WEB_USER, describe_credentials, generate_strong_password, load_credentials  # noqa: E402
 from shared.proc import (  # noqa: E402
     CREATE_NO_WINDOW,
     decode_text,
@@ -38,11 +39,16 @@ ENV_FILE = APP_DIR / ".env"
 NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 AGENT_DEFS = [
-    ("hermes", "Hermes Agent", "adapters.hermes", "HermesAdapter", "请确认已安装 Hermes Agent 并至少初始化过一次会话（或设置 HERMES_HOME / HERMES_BIN）"),
-    ("mimo", "Xiaomi MiMo", "adapters.mimo", "MimoAdapter", "请打开 Xiaomi MiMo Desktop 或在 .env 中设置 MIMOCODE_DB_PATH / MIMO_DESKTOP_DATA_DIR"),
+    ("antigravity", "Antigravity", "adapters.antigravity", "AntigravityAdapter", "请安装 Antigravity CLI 并执行 `agy login`（或在 .env 中设置 AGY_BIN）"),
     ("claude", "Claude Code", "adapters.claude", "ClaudeAdapter", "请安装 Claude Code CLI 并执行 `claude auth login`（或在 .env 中设置 CLAUDE_BIN）"),
     ("codex", "Codex", "adapters.codex", "CodexAdapter", "请安装 Codex CLI 并执行 `codex login`（或在 .env 中设置 CODEX_BIN）"),
+    ("deepseek", "DeepSeek Harness", "adapters.deepseek", "DeepSeekAdapter", "请安装 `@deepseek-ai/dsh` 并在 .env 中配置 DSH_BIN / DEEPSEEK_API_KEY"),
+    ("hermes", "Hermes Agent", "adapters.hermes", "HermesAdapter", "请确认已安装 Hermes Agent 并至少初始化过一次会话（或设置 HERMES_HOME / HERMES_BIN）"),
     ("kimi", "Kimi Code", "adapters.kimi", "KimiAdapter", "请安装 Kimi Code CLI 并执行 `kimi login`（或在 .env 中设置 KIMI_BIN / KIMI_CODE_HOME）"),
+    ("minimax", "MiniMax Code", "adapters.minimax", "MinimaxAdapter", "请安装 MiniMax Code CLI 并执行 `mcode login`（或在 .env 中设置 MCODE_BIN / MINIMAX_API_KEY）"),
+    ("mimo", "Xiaomi MiMo", "adapters.mimo", "MimoAdapter", "请打开 Xiaomi MiMo Desktop 或在 .env 中设置 MIMOCODE_DB_PATH / MIMO_DESKTOP_DATA_DIR"),
+    ("opencode", "OpenCode", "adapters.opencode", "OpenCodeAdapter", "请安装 OpenCode CLI 或在 .env 中设置 OPENCODE_BIN / OPENCODE_DB_PATH"),
+    ("workbuddy", "WorkBuddy", "adapters.workbuddy", "WorkBuddyAdapter", "请完成 WorkBuddy 无头 CLI 登录或在 .env 中设置 CODEBUDDY_API_KEY / CODEBUDDY_AUTH_TOKEN"),
 ]
 VALID_AGENT_KEYS = [x[0] for x in AGENT_DEFS]
 
@@ -55,18 +61,17 @@ def _port() -> int:
         return 9300
 
 
-def _enabled_agents_from_env(env: dict[str, str], ready_agents: list[str] | None = None) -> list[str]:
+def _enabled_agents_from_env(env: dict[str, str], loaded_agents: list[str] | None = None) -> list[str]:
+    """Return agents enabled in gateway multi mode (matches gateway.py semantics)."""
     raw = (env.get("ARC2_ENABLED_AGENTS") or "").strip().lower()
-    if raw == "all":
-        return list(VALID_AGENT_KEYS)
-    if not raw or raw == "auto":
-        return list(ready_agents) if ready_agents else list(VALID_AGENT_KEYS)
+    if not raw or raw in ("auto", "all"):
+        return list(loaded_agents) if loaded_agents else list(VALID_AGENT_KEYS)
     out: list[str] = []
     for tok in re.split(r"[\s,;]+", raw):
         tok = tok.strip()
         if tok in VALID_AGENT_KEYS and tok not in out:
             out.append(tok)
-    return out or (list(ready_agents) if ready_agents else list(VALID_AGENT_KEYS))
+    return out or (list(loaded_agents) if loaded_agents else list(VALID_AGENT_KEYS))
 
 
 def _normalize_serve_path(raw: str) -> str:
@@ -85,7 +90,7 @@ def _resolve_target(mode: str, agent: str, port_override: int) -> tuple[str, str
         eff_mode = "multi"
     eff_agent = (agent or env.get("ARC2_AGENT") or "").strip().lower() if eff_mode == "single" else ""
     if eff_mode == "single" and eff_agent not in VALID_AGENT_KEYS:
-        raise ValueError("单 Agent 模式需要指定 --agent (hermes|mimo|claude|codex|kimi)")
+        raise ValueError(f"单 Agent 模式需要指定 --agent ({'|'.join(VALID_AGENT_KEYS)})")
 
     port = port_override if port_override > 0 else _port()
     pid_file = APP_DIR / (f"arc2-{eff_agent}.pid" if eff_mode == "single" else "arc2.pid")
@@ -109,7 +114,7 @@ def _http_get(url: str, timeout: float = 3.0) -> tuple[int, bytes]:
 
 
 def _health(port: int) -> bool:
-    code, body = _http_get(f"http://127.0.0.1:{port}/api/health", timeout=2.5)
+    code, body = _http_get(f"http://127.0.0.1:{port}/api/health?quick=1", timeout=2.5)
     if code != 200:
         return False
     try:
@@ -133,22 +138,26 @@ def _resolve_python(windowed: bool = True) -> str:
     if os.name != "nt":
         return sys.executable
     exe_name = "pythonw.exe" if windowed else "python.exe"
-    cands: list[Path] = []
-    local_app_raw = os.environ.get("LOCALAPPDATA", "").strip()
-    if local_app_raw:
-        local_app = Path(local_app_raw)
-        cands.extend([
-            local_app / "hermes" / "hermes-agent" / ".hermes-runtime" / "python" / "cpython-3.11-windows-x86_64-none" / exe_name,
-            local_app / "hermes" / "hermes-agent" / "venv" / "Scripts" / exe_name,
-        ])
-    cands.extend([
+    cands: list[Path] = [
         Path(sys.executable).parent / exe_name,
         Path(sys.executable),
-    ])
+    ]
+    for found in (shutil.which(exe_name), shutil.which("python")):
+        if found:
+            cands.append(Path(found))
     for p in cands:
         if p.is_file() and "WindowsApps" not in str(p):
             return str(p)
     return sys.executable
+
+
+def _parse_trusted_tailscale_users(raw: str) -> list[str]:
+    out: list[str] = []
+    for tok in re.split(r"[\s,;]+", (raw or "").strip()):
+        t = tok.strip().lower()
+        if t and t != "*" and t not in out:
+            out.append(t)
+    return out
 
 
 def _spawn_detached(cmd: list[str]) -> None:
@@ -283,19 +292,17 @@ def cmd_status(port: int, pid_file: Path, tag: str, mode: str, agent: str, as_js
         enabled = [agent]
     else:
         raw_en = (env.get("ARC2_ENABLED_AGENTS") or "").strip().lower()
-        ready_list: list[str] | None = None
-        if not raw_en or raw_en == "auto":
+        loaded_list: list[str] | None = None
+        if not raw_en or raw_en in ("auto", "all"):
             if healthy:
                 c_cfg, b_cfg = _http_get(f"http://127.0.0.1:{port}/api/config", timeout=2.5)
                 if c_cfg == 200:
                     try:
                         brands = json.loads(b_cfg.decode("utf-8")).get("brands") or []
-                        ready_list = [str(b.get("id")) for b in brands if isinstance(b, dict) and b.get("id")]
+                        loaded_list = [str(b.get("id")) for b in brands if isinstance(b, dict) and b.get("id")]
                     except Exception:
-                        ready_list = None
-            if ready_list is None:
-                _, ready_list, _ = _probe_agents()
-        enabled = _enabled_agents_from_env(env, ready_list)
+                        loaded_list = None
+        enabled = _enabled_agents_from_env(env, loaded_list)
 
     if as_json:
         print(json.dumps({
@@ -335,18 +342,20 @@ def cmd_doctor(port: int, as_json: bool = False) -> int:
         "env_exists": ENV_FILE.is_file(),
         "port": port,
         "http_healthy": _health(port),
-        "enabled_agents": _enabled_agents_from_env(env, ready_agents),
+        "enabled_agents": _enabled_agents_from_env(env),
+        "ready_agents": ready_agents,
         "tailscale": ts,
         "tailscale_bin": ts["bin"],
         "tailscale_host": ts["host"],
+        "tailscale_login_name": ts.get("login_name", ""),
         "agents": agents_map,
         "agent_guide": {
             "detected_ready_agents": ready_agents,
             "needs_manual_action": needs_manual,
             "questions_for_user": [
-                "要在工作台启用哪几个 Agent？（可直接采用检测到的已就绪 Agent，或指定 hermes,mimo,claude,codex,kimi / all）",
+                f"要在工作台启用哪几个 Agent？（可直接采用检测到的已就绪 Agent，或指定 {','.join(VALID_AGENT_KEYS)} / all）",
                 "需要通过 Tailscale 远程访问，还是仅限本机 127.0.0.1 使用（--local-only）？",
-                "登录密码由程序自动生成强随机密码（或沿用现有配置），还是由你指定自定义密码？",
+                "登录鉴权方式：仅用密码登录（程序自动生成强随机密码或自定义密码），还是在 Tailscale 远程访问时同时开启当前 Tailscale 账号免密直登（--trust-tailscale-self）？",
             ],
         },
     }
@@ -357,7 +366,11 @@ def cmd_doctor(port: int, as_json: bool = False) -> int:
         print(f"Python:   {report['python']} (v{report['python_version']})")
         print(f"构建产物: {'OK' if report['web_dist_exists'] else 'MISSING'} | .env: {'OK' if report['env_exists'] else '未初始化(onboard将自动生成)'}")
         print(f"本地网关: http://127.0.0.1:{port}/ ({'运行中' if report['http_healthy'] else '未运行'})")
-        print(f"Tailscale: {'已登录 ' + ts['host'] if ts['logged_in'] else ('已安装未登录' if ts['installed'] else '未安装')}")
+        if ts["logged_in"]:
+            ts_line = f"已登录 {ts['host']}" + (f" (账号: {ts['login_name']})" if ts.get("login_name") else "")
+        else:
+            ts_line = "已安装未登录" if ts["installed"] else "未安装"
+        print(f"Tailscale: {ts_line}")
         print(f"就绪 Agent: {', '.join(ready_agents) if ready_agents else '无'}")
         if needs_manual:
             print("未就绪 Agent:")
@@ -375,6 +388,7 @@ def cmd_credentials(port: int, show_password: bool = False, as_json: bool = Fals
     local_url = f"http://127.0.0.1:{port}/"
     remote_url = f"https://{ts_host}{serve_path if serve_path != '/' else '/'}" if ts_host else ""
     primary = summary.get("primary") or {}
+    trusted_ts = _parse_trusted_tailscale_users(env.get("ARC2_TRUST_TAILSCALE_USER") or "")
 
     if as_json:
         accounts = []
@@ -396,6 +410,7 @@ def cmd_credentials(port: int, show_password: bool = False, as_json: bool = Fals
             "primary_user": primary.get("username", "admin"),
             "account_count": summary.get("count", len(creds)),
             "password_configured": bool(primary.get("has_password") or primary.get("has_hash")),
+            "tailscale_trusted_users": trusted_ts,
             "accounts": accounts,
         }, ensure_ascii=False, indent=2))
         return 0
@@ -403,6 +418,8 @@ def cmd_credentials(port: int, show_password: bool = False, as_json: bool = Fals
     print(f"本地地址: {local_url}")
     if remote_url:
         print(f"远程地址: {remote_url}")
+    if trusted_ts:
+        print(f"Tailscale 免密直登: {', '.join(trusted_ts)} (经 Tailscale Serve HTTPS 自动放行)")
     print(f"主账号: {primary.get('username', 'admin')} | 账户数: {summary.get('count', 1)}")
     if show_password:
         for c in creds:
@@ -507,7 +524,7 @@ def _run_verify(port: int, local_only: bool = False) -> dict[str, Any]:
     checks: dict[str, Any] = {}
     diagnostics: list[str] = []
 
-    c_health, b_health = _http_get(f"{base}/api/health")
+    c_health, b_health = _http_get(f"{base}/api/health?quick=1")
     health_ok = False
     if c_health == 200:
         try:
@@ -597,7 +614,20 @@ def cmd_onboard(
     serve_path_arg: str,
     as_json: bool,
     reset_serve: bool = False,
+    trust_tailscale_self: bool = False,
+    trust_tailscale_user: str = "",
 ) -> int:
+    if (trust_tailscale_self or trust_tailscale_user.strip()) and local_only:
+        err = {
+            "status": "invalid_args",
+            "error": "--trust-tailscale-self / --trust-tailscale-user 仅适用于 Tailscale 远程访问模式，不能与 --local-only 同时使用",
+        }
+        if as_json:
+            print(json.dumps(err, ensure_ascii=False, indent=2))
+        else:
+            print(err["error"], file=sys.stderr)
+        return 2
+
     env = parse_env_file(ENV_FILE)
     raw_agents = (agents_arg or "auto").strip().lower()
     if raw_agents == "auto":
@@ -626,7 +656,7 @@ def cmd_onboard(
     else:
         enabled_env_val = ",".join(chosen)
     eff_serve_path = _normalize_serve_path(serve_path_arg or env.get("ARC2_SERVE_PATH") or "/")
-    eff_user = (username or env.get("ARC2_WEB_USER") or "admin").strip() or "admin"
+    eff_user = (username or env.get("ARC2_WEB_USER") or DEFAULT_WEB_USER).strip() or DEFAULT_WEB_USER
 
     updates: dict[str, str] = {
         "ARC2_HOST": "127.0.0.1",
@@ -651,15 +681,38 @@ def cmd_onboard(
             updates["ARC2_WEB_USER"] = eff_user
         pw_display = "（沿用现有 .env 密码，如需核对请运行 `python -X utf8 ctl.py credentials --show-password`）"
     else:
-        gen_pw = generate_strong_password(16)
+        gen_pw = DEFAULT_WEB_PASSWORD
         updates["ARC2_WEB_USER"] = eff_user
         updates["ARC2_WEB_PASSWORD"] = gen_pw
         pw_display = gen_pw
-        pw_generated = True
+        pw_generated = False
 
-    ts_info = detect_tailscale_status() if not local_only else {"installed": False, "logged_in": False, "host": ""}
+    ts_info = detect_tailscale_status() if not local_only else {"installed": False, "logged_in": False, "host": "", "login_name": ""}
     if not local_only and ts_info.get("host"):
         updates["ARC2_TAILSCALE_HOST"] = str(ts_info["host"])
+
+    requested_trusted = _parse_trusted_tailscale_users(trust_tailscale_user)
+    if trust_tailscale_self:
+        self_login = str(ts_info.get("login_name") or "").strip().lower()
+        if self_login and self_login not in requested_trusted:
+            requested_trusted.append(self_login)
+        elif ts_info.get("logged_in") and not self_login:
+            out = {
+                "status": "partial_failure",
+                "tailscale": ts_info,
+                "verify": {
+                    "ok": False,
+                    "diagnostics": ["无法从 Tailscale 自动获取当前账号 LoginName，请改用 --trust-tailscale-user <邮箱> 指定"],
+                },
+            }
+            if as_json:
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+            else:
+                print("无法从 Tailscale 自动获取当前账号 LoginName，请改用 --trust-tailscale-user <邮箱> 指定", file=sys.stderr)
+            return 1
+    if requested_trusted:
+        updates["ARC2_TRUST_TAILSCALE_USER"] = ",".join(requested_trusted)
+    eff_trusted = requested_trusted if requested_trusted else _parse_trusted_tailscale_users(env.get("ARC2_TRUST_TAILSCALE_USER") or "")
 
     upsert_env_kv(ENV_FILE, updates)
     load_credentials(ENV_FILE)
@@ -718,6 +771,10 @@ def cmd_onboard(
     lines += [
         f"- **运行模式**：`{mode}`" + (f" (`{agent}`)" if agent else ""),
         f"- **已启用 Agent**：`{', '.join(active_agents)}`",
+    ]
+    if eff_trusted:
+        lines.append(f"- **Tailscale 免密直登**：`{', '.join(eff_trusted)}`（通过 Tailscale HTTPS 入口自动放行；本机入口仍使用下方账号密码兜底）")
+    lines += [
         f"- **登录账号**：`{eff_user}`",
         f"- **登录密码**：`{pw_display}`",
         "",
@@ -734,6 +791,7 @@ def cmd_onboard(
         "enabled_agents": active_agents,
         "username": eff_user,
         "password_generated": pw_generated,
+        "tailscale_trusted_users": eff_trusted,
         "start": start_res,
         "tailscale": ts_res,
         "verify": verify_res,
@@ -762,6 +820,8 @@ def main() -> int:
     p.add_argument("--default-cwd", default="")
     p.add_argument("--serve-path", default="")
     p.add_argument("--reset-serve", action="store_true")
+    p.add_argument("--trust-tailscale-self", action="store_true")
+    p.add_argument("--trust-tailscale-user", default="")
     p.add_argument("--json", action="store_true")
     p.add_argument("--show-password", action="store_true")
     args = p.parse_args()
@@ -804,6 +864,8 @@ def main() -> int:
             serve_path_arg=args.serve_path,
             as_json=args.json,
             reset_serve=args.reset_serve,
+            trust_tailscale_self=args.trust_tailscale_self,
+            trust_tailscale_user=args.trust_tailscale_user,
         )
     return cmd_status(port, pid_file, tag, mode, agent, as_json=args.json)
 

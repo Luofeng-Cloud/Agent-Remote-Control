@@ -26,6 +26,8 @@ def generate_strong_password(length: int = 16) -> str:
 
 COOKIE_NAME = "arc2_session"
 COOKIE_TTL = 365 * 24 * 3600
+DEFAULT_WEB_USER = "admin"
+DEFAULT_WEB_PASSWORD = "123456"
 
 _LOGIN_LOCK = threading.Lock()
 _LOGIN_FAILS: dict[str, list[float]] = {}
@@ -58,7 +60,7 @@ def _ensure_arc2_secret(env_path: Path) -> str:
                 new_lines.append(line)
         if not replaced:
             new_lines.append(f"ARC2_WEB_SECRET={sec}")
-        tmp = env_path.with_suffix(".env.tmp")
+        tmp = env_path.parent / f"{env_path.name}.tmp"
         tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
         tmp.replace(env_path)
         _SECRET_CACHE = sec
@@ -71,7 +73,7 @@ def load_credentials(arc2_env_path: Path) -> tuple[str, list[dict[str, str]]]:
     env = parse_env_file(arc2_env_path)
     creds: list[dict[str, str]] = []
 
-    primary_user = (env.get("ARC2_WEB_USER") or os.environ.get("ARC2_WEB_USER") or "admin").strip() or "admin"
+    primary_user = (env.get("ARC2_WEB_USER") or os.environ.get("ARC2_WEB_USER") or DEFAULT_WEB_USER).strip() or DEFAULT_WEB_USER
     primary_pw = env.get("ARC2_WEB_PASSWORD") or os.environ.get("ARC2_WEB_PASSWORD") or ""
     primary_hash = (env.get("ARC2_WEB_PASSWORD_HASH") or os.environ.get("ARC2_WEB_PASSWORD_HASH") or "").strip()
 
@@ -107,7 +109,7 @@ def load_credentials(arc2_env_path: Path) -> tuple[str, list[dict[str, str]]]:
     if not creds:
         with _SECRET_LOCK:
             env2 = parse_env_file(arc2_env_path)
-            u2 = (env2.get("ARC2_WEB_USER") or os.environ.get("ARC2_WEB_USER") or "admin").strip() or "admin"
+            u2 = (env2.get("ARC2_WEB_USER") or os.environ.get("ARC2_WEB_USER") or DEFAULT_WEB_USER).strip() or DEFAULT_WEB_USER
             pw2 = env2.get("ARC2_WEB_PASSWORD") or os.environ.get("ARC2_WEB_PASSWORD") or ""
             hash2 = (env2.get("ARC2_WEB_PASSWORD_HASH") or os.environ.get("ARC2_WEB_PASSWORD_HASH") or "").strip()
             if pw2 or hash2:
@@ -118,7 +120,7 @@ def load_credentials(arc2_env_path: Path) -> tuple[str, list[dict[str, str]]]:
                     "password_hash": hash2,
                 })
             else:
-                generated_pw = generate_strong_password(16)
+                generated_pw = DEFAULT_WEB_PASSWORD
                 upsert_env_kv(
                     arc2_env_path,
                     {
@@ -221,20 +223,51 @@ def check_cookie(secret: str, val: str) -> str | None:
     return None
 
 
-def parse_request_user(headers: Any, arc2_env_path: Path) -> str | None:
+def _trusted_tailscale_users(arc2_env_path: Path) -> list[str]:
+    env = parse_env_file(arc2_env_path)
+    raw = (env.get("ARC2_TRUST_TAILSCALE_USER") or os.environ.get("ARC2_TRUST_TAILSCALE_USER") or "").strip()
+    if not raw:
+        return []
+    users: list[str] = []
+    for tok in re.split(r"[\s,;]+", raw):
+        t = tok.strip().lower()
+        if t and t != "*" and t not in users:
+            users.append(t)
+    return users
+
+
+def parse_request_auth(headers: Any, arc2_env_path: Path, client_ip: str = "") -> tuple[str | None, str]:
     raw_cookie = headers.get("Cookie", "")
-    if not raw_cookie:
-        return None
-    c = http.cookies.SimpleCookie()
-    try:
-        c.load(raw_cookie)
-    except Exception:
-        return None
-    morsel = c.get(COOKIE_NAME)
-    if not morsel:
-        return None
-    secret, _ = load_credentials(arc2_env_path)
-    return check_cookie(secret, morsel.value)
+    if raw_cookie:
+        c = http.cookies.SimpleCookie()
+        try:
+            c.load(raw_cookie)
+            morsel = c.get(COOKIE_NAME)
+            if morsel:
+                secret, _ = load_credentials(arc2_env_path)
+                user = check_cookie(secret, morsel.value)
+                if user:
+                    return user, "cookie"
+        except Exception:
+            pass
+
+    trusted = _trusted_tailscale_users(arc2_env_path)
+    if trusted and client_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        proto = (headers.get("X-Forwarded-Proto") or "").strip().lower()
+        fetch_site = (headers.get("Sec-Fetch-Site") or "").strip().lower()
+        ts_login = (headers.get("Tailscale-User-Login") or "").strip()
+        if proto == "https" and fetch_site != "cross-site" and ts_login:
+            ts_lower = ts_login.lower()
+            for allow in trusted:
+                if hmac.compare_digest(ts_lower, allow):
+                    return ts_login, "tailscale"
+
+    return None, ""
+
+
+def parse_request_user(headers: Any, arc2_env_path: Path, client_ip: str = "") -> str | None:
+    user, _ = parse_request_auth(headers, arc2_env_path, client_ip=client_ip)
+    return user
 
 
 def is_rate_limited(ip: str) -> bool:

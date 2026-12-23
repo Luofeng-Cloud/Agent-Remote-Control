@@ -4,6 +4,7 @@ import { apiUrl } from './api';
 export interface SseHandlers {
   onEvent: (event: string, data: Record<string, unknown>) => void;
   onError?: () => void;
+  onAuthCheck?: () => void;
 }
 
 function connectSse(url: string, events: string[], handlers: SseHandlers): () => void {
@@ -11,6 +12,7 @@ function connectSse(url: string, events: string[], handlers: SseHandlers): () =>
   let es: EventSource | null = null;
   let retryTimer: number | null = null;
   let backoffMs = 1000;
+  let consecutiveErrors = 0;
 
   const open = () => {
     if (closed) return;
@@ -18,6 +20,7 @@ function connectSse(url: string, events: string[], handlers: SseHandlers): () =>
     for (const ev of events) {
       es.addEventListener(ev, (msg) => {
         backoffMs = 1000;
+        consecutiveErrors = 0;
         try {
           const parsed = JSON.parse((msg as MessageEvent).data || '{}') as Record<string, unknown>;
           handlers.onEvent(ev, parsed);
@@ -32,7 +35,11 @@ function connectSse(url: string, events: string[], handlers: SseHandlers): () =>
         es = null;
       }
       if (closed) return;
+      consecutiveErrors += 1;
       handlers.onError?.();
+      if (consecutiveErrors >= 2) {
+        handlers.onAuthCheck?.();
+      }
       const wait = backoffMs;
       backoffMs = Math.min(backoffMs * 2, 15000);
       retryTimer = window.setTimeout(open, wait);
@@ -71,15 +78,16 @@ function connectSse(url: string, events: string[], handlers: SseHandlers): () =>
   };
 }
 
-export function connectGlobalEvents(handlers: SseHandlers): () => void {
-  return connectSse(apiUrl('/api/events'), ['connected', 'session_status'], handlers);
+export function connectGlobalEvents(agent: AgentId | '', handlers: SseHandlers): () => void {
+  const url = agent ? apiUrl(`/api/events?agent=${encodeURIComponent(agent)}`) : apiUrl('/api/events');
+  return connectSse(url, ['connected', 'session_status', 'sessions_changed'], handlers);
 }
 
 export function connectSessionEvents(agent: AgentId, sid: string, handlers: SseHandlers): () => void {
   const url = apiUrl(`/api/a/${agent}/sessions/${encodeURIComponent(sid)}/events`);
   return connectSse(
     url,
-    ['snapshot', 'status', 'text_delta', 'reasoning_delta', 'tool_event', 'session_updated', 'done', 'error'],
+    ['snapshot', 'status', 'text_delta', 'reasoning_delta', 'tool_event', 'session_updated', 'queue_updated', 'done', 'error'],
     handlers
   );
 }

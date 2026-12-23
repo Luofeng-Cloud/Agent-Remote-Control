@@ -17,6 +17,7 @@ MAX_DIFF_BYTES = 64 * 1024
 def _run_git(cwd: Path, args: list[str], timeout: float = 4.0) -> tuple[int, str]:
     kw: dict[str, Any] = {
         "cwd": str(cwd),
+        "stdin": subprocess.DEVNULL,
         "capture_output": True,
         "text": True,
         "encoding": "utf-8",
@@ -41,7 +42,8 @@ def _synthetic_untracked_diff(root: Path, rel_path: str) -> tuple[str, int, int,
     if not fp.is_file():
         return "", 0, 0, False
     try:
-        raw = fp.read_bytes()
+        with fp.open("rb") as f:
+            raw = f.read(MAX_DIFF_BYTES + 1)
     except OSError:
         return "", 0, 0, False
     if b"\x00" in raw[:4096]:
@@ -65,11 +67,38 @@ def _unquote_git_path(raw: str) -> str:
     s = raw.strip()
     if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
         s = s[1:-1]
-        try:
-            s = bytes(s, "utf-8").decode("unicode_escape")
-        except Exception:
-            pass
+        buf = bytearray()
+        i = 0
+        n = len(s)
+        simple = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+        while i < n:
+            ch = s[i]
+            if ch == "\\" and i + 1 < n:
+                nxt = s[i + 1]
+                if nxt in "01234567" and i + 3 < n and all(c in "01234567" for c in s[i + 1:i + 4]):
+                    buf.append(int(s[i + 1:i + 4], 8) & 0xFF)
+                    i += 4
+                    continue
+                if nxt in simple:
+                    buf.append(simple[nxt])
+                    i += 2
+                    continue
+            buf.extend(ch.encode("utf-8"))
+            i += 1
+        return buf.decode("utf-8", errors="replace")
     return s
+
+
+def _extract_rename_target(p: str) -> str:
+    if " => " not in p:
+        return p
+    if "{" in p and "}" in p:
+        pre, rest = p.split("{", 1)
+        mid, post = rest.split("}", 1)
+        if " => " in mid:
+            return (pre + mid.split(" => ", 1)[1] + post).replace("//", "/")
+    return p.split(" => ", 1)[1].strip()
+
 
 
 def collect_git_changes(cwd: str) -> dict[str, Any]:
@@ -117,9 +146,7 @@ def collect_git_changes(cwd: str) -> dict[str, Any]:
             add_s, del_s, p_raw = parts
             adds = int(add_s) if add_s.isdigit() else 0
             dels = int(del_s) if del_s.isdigit() else 0
-            p_clean = _unquote_git_path(p_raw)
-            if " -> " in p_clean:
-                p_clean = p_clean.split(" -> ", 1)[1].strip()
+            p_clean = _extract_rename_target(_unquote_git_path(p_raw))
             numstat_map[p_clean.replace("\\", "/")] = (adds, dels)
 
     files: list[dict[str, Any]] = []

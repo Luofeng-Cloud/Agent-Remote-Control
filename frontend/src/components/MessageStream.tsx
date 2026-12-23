@@ -1,17 +1,26 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, Check, ChevronDown, Copy, FileText, Image as ImageIcon } from 'lucide-react';
-import type { AgentId, AgentMeta, ChatMessage, FileRef, PreviewTarget } from '../types';
-import { enhanceCodeBlocks, formatRelativeTime, renderMarkdownHtml } from '../lib/markdown';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDown, Check, ChevronDown, Copy, FileText, Image as ImageIcon, PenLine, Undo2 } from 'lucide-react';
+import type { AgentId, AgentMeta, BrandMeta, ChatMessage, FileRef, PreviewTarget } from '../types';
+import { copyTextToClipboard, enhanceCodeBlocks, formatRelativeTime, renderMarkdownHtml } from '../lib/markdown';
+import { buildFileUrl } from '../lib/api';
 import { ExecutionTimeline, type TimelineStep } from './ExecutionTimeline';
 
 interface MessageStreamProps {
   agent: AgentMeta | undefined;
+  brand?: BrandMeta;
   agentId: AgentId;
+  sessionId: string | null;
+  loading?: boolean;
   messages: ChatMessage[];
   liveText: string;
   liveReasoning: string;
   isRunning: boolean;
+  isExternalRunning?: boolean;
   onPreviewFile: (target: PreviewTarget) => void;
+  onRestoreText?: (text: string) => void;
+  onRewindMessage?: (msg: ChatMessage) => void;
+  canRewind?: boolean;
+  onCopied?: () => void;
 }
 
 type StreamSegment =
@@ -43,9 +52,23 @@ function toolCallsToSteps(msg: ChatMessage): TimelineStep[] {
   });
 }
 
-function AssistantMarkdown({ content }: { content: string }) {
+const AssistantMarkdown = memo(function AssistantMarkdown({
+  content,
+  agentId,
+  onPreviewFile,
+}: {
+  content: string;
+  agentId: AgentId;
+  onPreviewFile: (target: PreviewTarget) => void;
+}) {
   const ref = useRef<HTMLDivElement | null>(null);
-  const html = useMemo(() => renderMarkdownHtml(content), [content]);
+  const html = useMemo(
+    () =>
+      renderMarkdownHtml(content, {
+        resolveFileUrl: (absPath) => buildFileUrl(absPath, agentId, false),
+      }),
+    [content, agentId]
+  );
 
   useEffect(() => {
     enhanceCodeBlocks(ref.current);
@@ -56,22 +79,54 @@ function AssistantMarkdown({ content }: { content: string }) {
       ref={ref}
       className="prose"
       dangerouslySetInnerHTML={{ __html: html }}
+      onClick={(e) => {
+        const a = (e.target as HTMLElement | null)?.closest('a[data-local-file]');
+        if (!a) return;
+        e.preventDefault();
+        const p = a.getAttribute('data-local-file') || '';
+        if (!p) return;
+        const name = p.split(/[\\/]/).filter(Boolean).pop() || p;
+        const dot = name.lastIndexOf('.');
+        const ext = dot > 0 ? name.slice(dot).toLowerCase() : '';
+        onPreviewFile({ name, path: p, ext });
+      }}
     />
   );
-}
+});
 
-export function MessageStream({
+export const MessageStream = memo(function MessageStream({
   agent,
+  brand,
+  agentId,
+  sessionId,
+  loading = false,
   messages,
   liveText,
   liveReasoning,
   isRunning,
+  isExternalRunning = false,
   onPreviewFile,
+  onRestoreText,
+  onRewindMessage,
+  canRewind = false,
+  onCopied,
 }: MessageStreamProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const brandIcon = agent?.icon || brand?.icon || '';
+  const brandLabel = agent?.label || brand?.label || '';
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [copiedId, setCopiedId] = useState<string | number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
   const stickBottomRef = useRef(true);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const segments = useMemo<StreamSegment[]>(() => {
     const out: StreamSegment[] = [];
@@ -118,10 +173,21 @@ export function MessageStream({
   }, [messages]);
 
   useEffect(() => {
+    stickBottomRef.current = true;
+    setShowScrollBottom(false);
+  }, [agentId, sessionId]);
+
+  useEffect(() => {
     const el = scrollRef.current;
     if (!el || !stickBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [segments.length, liveText, liveReasoning, isRunning]);
+    const raf = window.requestAnimationFrame(() => {
+      if (scrollRef.current && stickBottomRef.current) {
+        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [agentId, sessionId, messages, liveText, liveReasoning, isRunning, isExternalRunning]);
 
   const onScroll = () => {
     const el = scrollRef.current;
@@ -138,10 +204,16 @@ export function MessageStream({
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   };
 
-  const copyMessage = (id: string | number, text: string) => {
-    navigator.clipboard?.writeText(text).then(() => {
-      setCopiedId(id);
-      window.setTimeout(() => setCopiedId(null), 1500);
+  const copyMessage = (key: string | number, text: string) => {
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) return;
+      setCopiedId(key);
+      onCopied?.();
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedId(null);
+      }, 1500);
     });
   };
 
@@ -164,34 +236,99 @@ export function MessageStream({
     );
   };
 
+  const liveTrim = liveText.trim();
+  const liveReasonTrim = liveReasoning.trim();
+  let liveAlreadyPersisted = false;
+  if (liveTrim || liveReasonTrim) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.role === 'user') break;
+      if (m.role === 'assistant') {
+        const mc = (m.content || '').trim();
+        const mr = (m.reasoning || '').trim();
+        const textMatch =
+          !liveTrim || (mc.length > 0 && (mc.includes(liveTrim) || liveTrim.includes(mc)));
+        const reasonMatch =
+          !liveReasonTrim ||
+          (mr.length > 0 && (mr.includes(liveReasonTrim) || liveReasonTrim.includes(mr)));
+        if (textMatch && reasonMatch) {
+          liveAlreadyPersisted = true;
+          break;
+        }
+      }
+    }
+  }
   const hasLiveOverlay =
-    isRunning &&
-    (liveText || liveReasoning) &&
-    !messages.some((m) => m.streaming);
+    Boolean(liveTrim || liveReasonTrim) &&
+    !messages.some((m) => m.streaming) &&
+    !liveAlreadyPersisted;
 
   return (
-    <div className="stream-wrap" ref={scrollRef} onScroll={onScroll}>
-      <div className="stream-inner">
-        {segments.length === 0 && !hasLiveOverlay ? (
-          <div className="empty-stage">
-            <div className="empty-logo">
-              <img src={agent?.icon || 'icon-192.png'} alt="" width={52} height={52} />
+    <div className="stream-shell">
+      <div className="stream-wrap" ref={scrollRef} onScroll={onScroll}>
+        <div className="stream-inner">
+        {segments.length === 0 && !hasLiveOverlay && !isRunning ? (
+          sessionId && loading ? (
+            <div className="empty-stage">
+              <p className="empty-sub">正在加载会话内容...</p>
             </div>
-            <h1 className="empty-title">{agent?.label || '远程工作台'}</h1>
-            <p className="empty-sub">
-              直接输入任务指令开始新会话，或在右侧工作区浏览代码改动与项目文件。
-            </p>
-          </div>
+          ) : (
+            <div className="empty-stage">
+              <div className="empty-logo">
+                {brandIcon ? <img src={brandIcon} alt="" width={52} height={52} /> : null}
+              </div>
+              <h1 className="empty-title">{brandLabel || '远程工作台'}</h1>
+              <p className="empty-sub">
+                直接输入任务指令开始新会话，或在右侧工作区浏览代码改动与项目文件。
+              </p>
+            </div>
+          )
         ) : null}
 
         {segments.map((seg) => {
           if (seg.kind === 'user') {
+            const userCopyKey = `user-${seg.msg.id}-${seg.key}`;
             return (
-              <div key={seg.key} className="msg-user-row">
+              <div key={seg.key} className="user-msg-wrap">
                 <div className="msg-user-bubble">
                   {seg.msg.content ? <div>{seg.msg.content}</div> : null}
                   {renderFiles(seg.msg.files)}
                 </div>
+                {seg.msg.content ? (
+                  <div className="user-msg-actions">
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="复制消息"
+                      aria-label="复制消息"
+                      onClick={() => copyMessage(userCopyKey, seg.msg.content || '')}
+                    >
+                      {copiedId === userCopyKey ? <Check size={13} /> : <Copy size={13} />}
+                    </button>
+                    {onRestoreText ? (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title="填回输入框编辑"
+                        aria-label="填回输入框编辑"
+                        onClick={() => onRestoreText(seg.msg.content || '')}
+                      >
+                        <PenLine size={13} />
+                      </button>
+                    ) : null}
+                    {canRewind && !isRunning && !isExternalRunning && seg.msg.rewind_token && onRewindMessage ? (
+                      <button
+                        type="button"
+                        className="icon-btn danger-hover"
+                        title="撤回此条及后续对话"
+                        aria-label="撤回此条及后续对话"
+                        onClick={() => onRewindMessage(seg.msg)}
+                      >
+                        <Undo2 size={13} />
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             );
           }
@@ -236,7 +373,7 @@ export function MessageStream({
 
               {steps.length > 0 ? <ExecutionTimeline steps={steps} /> : null}
 
-              {msg.content ? <AssistantMarkdown content={msg.content} /> : null}
+              {msg.content ? <AssistantMarkdown content={msg.content} agentId={agentId} onPreviewFile={onPreviewFile} /> : null}
               {renderFiles(msg.files)}
             </article>
           );
@@ -248,7 +385,7 @@ export function MessageStream({
               <span style={{ fontWeight: 600, color: 'var(--fg)' }}>
                 {agent?.short_name || agent?.label || 'Agent'}
               </span>
-              <span style={{ color: 'var(--accent)' }}>正在输出...</span>
+              {isRunning ? <span style={{ color: 'var(--accent)' }}>正在输出...</span> : null}
             </div>
             {liveReasoning ? (
               <details className="reasoning-details" open>
@@ -259,16 +396,17 @@ export function MessageStream({
                 <div className="reasoning-body">{liveReasoning}</div>
               </details>
             ) : null}
-            {liveText ? <AssistantMarkdown content={liveText} /> : null}
+            {liveText ? <AssistantMarkdown content={liveText} agentId={agentId} onPreviewFile={onPreviewFile} /> : null}
           </article>
         ) : null}
 
-        {isRunning && !hasLiveOverlay && !messages.some((m) => m.streaming) ? (
+        {(isRunning || isExternalRunning) && !hasLiveOverlay && !messages.some((m) => m.streaming) ? (
           <div className="msg-meta-bar" style={{ paddingTop: 4 }}>
             <span className="status-dot running" aria-hidden="true" />
-            <span>正在处理任务...</span>
+            <span>{isRunning ? '正在处理任务...' : '本地端运行中...'}</span>
           </div>
         ) : null}
+        </div>
       </div>
 
       {showScrollBottom ? (
@@ -279,4 +417,4 @@ export function MessageStream({
       ) : null}
     </div>
   );
-}
+});

@@ -1,6 +1,8 @@
 import type { ColorSchemeMode } from '../types';
 
 const STORAGE_KEY = 'arc2-color-scheme';
+let switchRaf1 = 0;
+let switchRaf2 = 0;
 
 export function readStoredColorScheme(): ColorSchemeMode {
   try {
@@ -20,6 +22,15 @@ export function resolveColorScheme(mode: ColorSchemeMode): 'light' | 'dark' {
 export function applyColorScheme(mode: ColorSchemeMode): 'light' | 'dark' {
   const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
   const root = document.documentElement;
+  const prevResolved = root.dataset.resolvedTheme;
+  const resolved = resolveColorScheme(mode);
+  if (prevResolved && prevResolved !== resolved) {
+    if (switchRaf1) window.cancelAnimationFrame(switchRaf1);
+    if (switchRaf2) window.cancelAnimationFrame(switchRaf2);
+    switchRaf1 = 0;
+    switchRaf2 = 0;
+    root.dataset.themeSwitching = '1';
+  }
   if (mode === 'system') {
     try {
       localStorage.removeItem(STORAGE_KEY);
@@ -38,8 +49,17 @@ export function applyColorScheme(mode: ColorSchemeMode): 'light' | 'dark' {
     root.dataset.themeOverride = mode;
   }
 
-  const resolved = resolveColorScheme(mode);
   root.dataset.resolvedTheme = resolved;
+  if (root.dataset.themeSwitching) {
+    void root.offsetHeight;
+    switchRaf1 = window.requestAnimationFrame(() => {
+      switchRaf1 = 0;
+      switchRaf2 = window.requestAnimationFrame(() => {
+        switchRaf2 = 0;
+        delete root.dataset.themeSwitching;
+      });
+    });
+  }
   return resolved;
 }
 

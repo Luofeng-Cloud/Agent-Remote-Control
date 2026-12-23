@@ -5,15 +5,16 @@ set "PYTHONPATH=%~dp0"
 title Agent Remote Control 总控台
 
 set "PY_EXE="
-if exist "%LOCALAPPDATA%\hermes\hermes-agent\.hermes-runtime\python\cpython-3.11-windows-x86_64-none\python.exe" set "PY_EXE=%LOCALAPPDATA%\hermes\hermes-agent\.hermes-runtime\python\cpython-3.11-windows-x86_64-none\python.exe"
-if not defined PY_EXE if exist "%LOCALAPPDATA%\hermes\hermes-agent\venv\Scripts\python.exe" set "PY_EXE=%LOCALAPPDATA%\hermes\hermes-agent\venv\Scripts\python.exe"
+for /f "delims=" %%I in ('where python 2^>nul') do (
+  echo %%I | find /i "WindowsApps" >nul || if not defined PY_EXE set "PY_EXE=%%I"
+)
 if not defined PY_EXE (
-  for /f "delims=" %%I in ('where python 2^>nul') do (
+  for /f "delims=" %%I in ('py -3 -c "import sys; print(sys.executable)" 2^>nul') do (
     echo %%I | find /i "WindowsApps" >nul || if not defined PY_EXE set "PY_EXE=%%I"
   )
 )
 if not defined PY_EXE (
-  echo [错误] 未找到可用的 Python 解释器。
+  echo [错误] 未找到可用的 Python 解释器（请安装 Python 3.10+）。
   pause
   exit /b 1
 )
@@ -30,10 +31,10 @@ echo  [1] 启动网关 (start)
 echo  [2] 停止网关 (stop)
 echo  [3] 重启网关 (restart)
 echo  [4] 查看详细状态 (status)
-echo  [5] 打开本地浏览器
+echo  [5] 打开本地控制台
 echo  [D] 环境自检 (doctor)
-echo  [O] 一键部署向导 (onboard --agents auto)
-echo  [C] 查看登录密码与远程链接 (credentials)
+echo  [O] 一键向导部署 (onboard --agents auto)
+echo  [C] 查看登录账号与远程链接 (credentials)
 echo  [T] 修复 Tailscale Serve 映射 (repair-tailscale)
 echo  [0] 退出
 echo.

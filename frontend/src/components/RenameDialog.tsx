@@ -11,26 +11,52 @@ export function RenameDialog({ open, initialTitle, onClose, onSubmit }: RenameDi
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [title, setTitle] = useState(initialTitle);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
 
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
     if (open && !dlg.open) {
       setTitle(initialTitle);
+      setError('');
       dlg.showModal();
     } else if (!open && dlg.open) {
       dlg.close();
     }
   }, [open, initialTitle]);
 
+  // Safari fallback for closedby="any"
+  useEffect(() => {
+    const dlg = dialogRef.current;
+    if (!dlg || 'closedBy' in HTMLDialogElement.prototype) return;
+    let outsideDown = false;
+    const isOutside = (e: PointerEvent) => {
+      const r = dlg.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    const onDown = (e: PointerEvent) => { outsideDown = isOutside(e); };
+    const onUp = (e: PointerEvent) => {
+      if (outsideDown && isOutside(e)) dlg.close();
+    };
+    dlg.addEventListener('pointerdown', onDown);
+    dlg.addEventListener('pointerup', onUp);
+    return () => {
+      dlg.removeEventListener('pointerdown', onDown);
+      dlg.removeEventListener('pointerup', onUp);
+    };
+  }, []);
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const clean = title.trim();
     if (!clean || saving) return;
     setSaving(true);
+    setError('');
     try {
       await onSubmit(clean);
       onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '重命名失败');
     } finally {
       setSaving(false);
     }
@@ -44,9 +70,9 @@ export function RenameDialog({ open, initialTitle, onClose, onSubmit }: RenameDi
       onClose={onClose}
     >
       <form onSubmit={handleSubmit} style={{ padding: 20, width: 'min(420px, 88vw)', display: 'flex', flexDirection: 'column', gap: 14 }}>
-        <h1 id="rename-dialog-title" style={{ margin: 0, fontSize: 'var(--text-lg)' }}>
+        <h2 id="rename-dialog-title" style={{ margin: 0, fontSize: 'var(--text-lg)' }}>
           重命名会话
-        </h1>
+        </h2>
         <input
           className="field-input"
           type="text"
@@ -56,6 +82,7 @@ export function RenameDialog({ open, initialTitle, onClose, onSubmit }: RenameDi
           value={title}
           onChange={(e) => setTitle(e.target.value)}
         />
+        {error ? <div className="login-err" role="alert">{error}</div> : null}
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
           <button
             type="button"
@@ -64,7 +91,7 @@ export function RenameDialog({ open, initialTitle, onClose, onSubmit }: RenameDi
           >
             取消
           </button>
-          <button type="submit" className="btn-primary" style={{ height: 32 }} disabled={saving || !title.trim()}>
+          <button type="submit" className="btn-primary btn-sm" disabled={saving || !title.trim()}>
             {saving ? '保存中...' : '保存'}
           </button>
         </div>

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -88,32 +89,46 @@ SENSITIVE_NAMES = {
     "config.yaml", "config.yml", ".env", "auth.json", "state.db", "mimocode.db",
     "credentials", ".credentials.json", "id_rsa", "id_ed25519", "id_ecdsa",
     "known_hosts", "authorized_keys", "opencode.db",
+    "conversation_summaries.db", "runtime-state.sqlite", "workbuddy.db", "state_5.sqlite",
 }
 
 SENSITIVE_DIRS = {".ssh", ".aws", ".gnupg", ".kube"}
 
 _LOCAL_PATH_RE = re.compile(
     r"(?:"
-    r"(?:file:///)?[A-Za-z]:[/\\][^\n\r\"'<>|*?`]+"
-    r"|/(?:[cdefghCDEFGH])/[^\n\r\"'<>|*?`]+"
-    r"|/(?:Users|home|tmp|var|opt|mnt)/[^\n\r\"'<>|*?`]+"
+    r"(?:file:///)?[A-Za-z]:[/\\][^\n\r\"'<>|*?`)\]}（），。；：！？【】《》「」]+"
+    r"|/(?:[cdefghCDEFGH])/[^\n\r\"'<>|*?`)\]}（），。；：！？【】《》「」]+"
+    r"|/(?:Users|home|tmp|var|opt|mnt)/[^\n\r\"'<>|*?`)\]}（），。；：！？【】《》「」]+"
     r")"
 )
 _MEDIA_LINE_RE = re.compile(r"(?im)^\s*MEDIA:\s*(.+?)\s*$")
 
 
 def normalize_local_path(raw: str) -> str:
-    """Normalize local filesystem paths including file:// and MSYS /c/... on Windows."""
+    """Normalize local filesystem paths including file://, #L anchors, and MSYS /c/... on Windows."""
     s = str(raw or "").strip()
     if not s:
         return ""
     if s.startswith("<") and s.endswith(">"):
         s = s[1:-1].strip()
     s = s.strip("`'\"")
+    is_file_uri = False
     if s.lower().startswith("file:///"):
         s = s[8:]
+        is_file_uri = True
     elif s.lower().startswith("file://"):
         s = s[7:]
+        is_file_uri = True
+    if is_file_uri:
+        if "#" in s:
+            s = s.split("#", 1)[0]
+        if "?" in s:
+            s = s.split("?", 1)[0]
+        s = urllib.parse.unquote(s)
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:", s):
+            s = s[1:]
+    else:
+        s = re.sub(r"#L\d+(?:-L?\d+)?$", "", s, flags=re.IGNORECASE)
     if os.name == "nt":
         m = re.match(r"^/([a-zA-Z])/(.*)$", s)
         if m:

@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -20,11 +21,23 @@ try:
 except ImportError:
     tomllib = None  # type: ignore[assignment]
 
-from .base import BaseAdapter
+from .base import BaseAdapter, sqlite_sig, stat_sig
 from shared.events import EVENT_BUS
 from shared.files import register_allowed_files
 from shared.paths import build_file_entry, extract_files_from_value, extract_paths_from_text
-from shared.proc import atomic_write_json, kill_proc_tree, parse_env_file, parse_extra_roots, read_json_safe
+from shared.proc import (
+    atomic_write_json,
+    close_proc_pipes,
+    kill_proc_tree,
+    parse_env_file,
+    parse_extra_roots,
+    popen_extra_kwargs,
+    prune_dict_fifo,
+    prune_jobs_dict,
+    read_json_safe,
+    sqlite_ro_uri,
+)
+from shared.rewind import atomic_write_lines, backup_file
 
 ARC2_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_ENV = ARC2_ROOT / ".env"
@@ -51,6 +64,7 @@ _JOBS: dict[str, dict[str, Any]] = {}
 _SESSION_JOB: dict[str, str] = {}
 _ROLLOUT_CACHE: dict[str, tuple[int, int, dict[str, Any], list[dict[str, Any]]]] = {}
 _LIVE_BUFFERS: dict[str, dict[str, Any]] = {}
+_SID_PATH_CACHE: dict[str, Path] = {}
 
 
 def _default_cwd() -> str:
@@ -216,7 +230,7 @@ def _parse_rollout(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     except OSError:
         return {}, []
 
-    for line in lines:
+    for line_idx, line in enumerate(lines):
         line = line.strip()
         if not line:
             continue
@@ -256,7 +270,7 @@ def _parse_rollout(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
                     if files:
                         register_allowed_files([f["path"] for f in files])
                     idx += 1
-                    msgs.append({"id": idx, "role": "user", "content": txt, "files": files, "timestamp": ts or None})
+                    msgs.append({"id": idx, "role": "user", "content": txt, "files": files, "timestamp": ts or None, "rewind_token": f"line:{line_idx}"})
                 elif role == "assistant":
                     paths = list(pending_files)
                     pending_files.clear()
@@ -337,6 +351,7 @@ class CodexAdapter(BaseAdapter):
             "rename": True,
             "archive": True,
             "pin": True,
+            "rewind": True,
             "upload_file": True,
             "upload_image": True,
             "permission_modes": ["bypassPermissions", "workspace-write", "read-only"],
@@ -386,10 +401,9 @@ class CodexAdapter(BaseAdapter):
         if not STATE_DB.is_file():
             return {}
         try:
-            conn = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True, timeout=3.0)
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute("SELECT id, title, cwd, updated_at FROM threads").fetchall()
-            conn.close()
+            with closing(sqlite3.connect(sqlite_ro_uri(STATE_DB), uri=True, timeout=3.0)) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute("SELECT id, title, cwd, updated_at FROM threads").fetchall()
             return {r["id"]: dict(r) for r in rows}
         except Exception:
             return {}
@@ -402,10 +416,37 @@ class CodexAdapter(BaseAdapter):
         return files[:220]
 
     def _find_rollout(self, sid: str) -> Path | None:
-        if not SESSIONS_DIR.is_dir():
+        if not SESSIONS_DIR.is_dir() or not sid:
             return None
-        for p in SESSIONS_DIR.rglob(f"*{sid}*.jsonl"):
-            return p
+        sid_low = sid.lower()
+        exact: list[Path] = []
+        for p in SESSIONS_DIR.rglob("rollout-*.jsonl"):
+            name_low = p.name.lower()
+            if name_low == f"{sid_low}.jsonl" or name_low.endswith(f"-{sid_low}.jsonl"):
+                exact.append(p)
+        if exact:
+            exact.sort(key=lambda x: x.stat().st_mtime if x.exists() else 0, reverse=True)
+            return exact[0]
+        candidates: list[Path] = []
+        try:
+            for p in SESSIONS_DIR.rglob("rollout-*.jsonl"):
+                candidates.append(p)
+            candidates.sort(key=lambda x: x.stat().st_mtime if x.exists() else 0, reverse=True)
+            for p in candidates[:40]:
+                try:
+                    with p.open("r", encoding="utf-8", errors="replace") as f:
+                        for _ in range(5):
+                            ln = f.readline()
+                            if not ln:
+                                break
+                            obj = json.loads(ln)
+                            pl = obj.get("payload") if isinstance(obj, dict) and isinstance(obj.get("payload"), dict) else {}
+                            if pl.get("id") == sid or pl.get("session_id") == sid:
+                                return p
+                except Exception:
+                    continue
+        except OSError:
+            pass
         return None
 
     def list_sessions(self, query: str = "", filter_key: str = "") -> tuple[int, dict[str, Any]]:
@@ -464,14 +505,34 @@ class CodexAdapter(BaseAdapter):
         out_msgs = list(msgs)
         live = _LIVE_BUFFERS.get(sid)
         if live and (live.get("content") or live.get("reasoning")):
-            out_msgs.append({
-                "id": len(out_msgs) + 1,
-                "role": "assistant",
-                "content": live.get("content") or "",
-                "reasoning": live.get("reasoning") or None,
-                "streaming": True,
-                "files": [],
-            })
+            live_content = str(live.get("content") or "").strip()
+            live_reason = str(live.get("reasoning") or "").strip()
+            if live_content or live_reason:
+                already_persisted = False
+                for m in reversed(out_msgs):
+                    if m.get("role") == "user":
+                        break
+                    if m.get("role") == "assistant":
+                        mc = str(m.get("content") or "").strip()
+                        mr = str(m.get("reasoning") or "").strip()
+                        if (not live_content or live_content in mc or mc in live_content) and (
+                            not live_reason or live_reason in mr or mr in live_reason
+                        ):
+                            already_persisted = True
+                        break
+                if not already_persisted:
+                    out_msgs.append({
+                        "id": len(out_msgs) + 1,
+                        "role": "assistant",
+                        "content": live.get("content") or "",
+                        "reasoning": live.get("reasoning") or None,
+                        "streaming": True,
+                        "files": [],
+                    })
+        sliced_msgs = out_msgs[-250:]
+        total_user_turns = sum(1 for m in msgs if m.get("role") == "user")
+        visible_users = sum(1 for m in sliced_msgs if m.get("role") == "user")
+        user_turn_offset = max(0, total_user_turns - visible_users)
         with _JOBS_LOCK:
             active_jid = _SESSION_JOB.get(sid)
         return 200, {
@@ -484,11 +545,68 @@ class CodexAdapter(BaseAdapter):
                 "effort": ov.get("effort") or "high",
                 "permission_mode": ov.get("permission_mode") or _cfg("CODEX_PERMISSION_MODE", "bypassPermissions"),
                 "message_count": len(out_msgs),
+                "user_turn_offset": user_turn_offset,
                 "active_job_id": active_jid,
                 "status": "running" if active_jid else "idle",
             },
-            "messages": out_msgs[-250:],
+            "messages": sliced_msgs,
         }
+
+    def count_user_turns(self, sid: str) -> int | None:
+        fp = self._find_rollout(sid)
+        if not fp:
+            ov = self._load_meta().get(sid)
+            return 0 if ov else None
+        m_info, msgs = _parse_rollout(fp)
+        if not m_info:
+            return None
+        return sum(1 for m in msgs if m.get("role") == "user")
+
+    def rewind_session(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if sid in self.active_session_ids():
+            return 409, {"error": "当前会话正在运行，请先停止后再撤回"}
+        fp = self._find_rollout(sid)
+        if not fp or not fp.is_file():
+            return 404, {"error": "会话记录文件不存在"}
+        token = str(body.get("rewind_token") or "").strip()
+        m = re.fullmatch(r"line:(\d+)", token)
+        if not m:
+            return 400, {"error": "无效的撤回定位信息"}
+        cut_idx = int(m.group(1))
+        try:
+            lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            return 500, {"error": f"读取会话文件失败：{exc}"}
+        if cut_idx < 0 or cut_idx >= len(lines):
+            return 400, {"error": "撤回位置超出会话记录范围"}
+        try:
+            obj = json.loads(lines[cut_idx].strip())
+        except Exception:
+            return 400, {"error": "目标消息记录损坏，无法撤回"}
+        pl = obj.get("payload") if isinstance(obj, dict) and isinstance(obj.get("payload"), dict) else {}
+        if not isinstance(obj, dict) or obj.get("type") != "response_item" or pl.get("type") != "message" or pl.get("role") != "user":
+            return 400, {"error": "目标位置不是用户消息"}
+        restored_text = _clean_codex_user_text(_extract_codex_text(pl.get("content")))
+        if not restored_text:
+            restored_text = str(body.get("fallback_text") or "")
+        if cut_idx > 0:
+            try:
+                prev = json.loads(lines[cut_idx - 1].strip())
+            except Exception:
+                prev = None
+            prev_pl = prev.get("payload") if isinstance(prev, dict) and isinstance(prev.get("payload"), dict) else {}
+            if isinstance(prev, dict) and prev.get("type") == "event_msg" and prev_pl.get("type") == "user_message":
+                cut_idx -= 1
+        if backup_file("codex", sid, fp) is None:
+            return 500, {"error": "撤回前备份会话文件失败，已中止撤回操作"}
+        try:
+            atomic_write_lines(fp, lines[:cut_idx])
+        except OSError as exc:
+            return 500, {"error": f"写回会话文件失败：{exc}"}
+        with _CACHE_LOCK:
+            _ROLLOUT_CACHE.pop(str(fp), None)
+        self._update_meta(sid, updated_at=time.time())
+        return 200, {"ok": True, "text": restored_text, "removed_lines": len(lines) - cut_idx}
 
     def get_job(self, jid: str) -> tuple[int, dict[str, Any]]:
         with _JOBS_LOCK:
@@ -569,13 +687,27 @@ class CodexAdapter(BaseAdapter):
         proc = None
         timeout_sec = int(_cfg("ARC2_JOB_TIMEOUT", "900") or "900")
         timer = None
+        bound_sids: set[str] = {target_sid} if target_sid else set()
         try:
+            with _JOBS_LOCK:
+                if (_JOBS.get(job_id) or {}).get("aborted"):
+                    _JOBS[job_id]["status"] = "done"
+                    if target_sid:
+                        _LIVE_BUFFERS.pop(target_sid, None)
+                    return
             proc = subprocess.Popen(
                 cmd, cwd=run_cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                creationflags=0x08000000 if os.name == "nt" else 0,
+                **popen_extra_kwargs(),
             )
             with _JOBS_LOCK:
                 _JOBS[job_id]["pid"] = proc.pid
+                early_abort = bool((_JOBS.get(job_id) or {}).get("aborted"))
+            if early_abort:
+                kill_proc_tree(proc.pid)
+                proc.wait()
+                with _JOBS_LOCK:
+                    _JOBS[job_id]["status"] = "done"
+                return
             timer = threading.Timer(timeout_sec, lambda: kill_proc_tree(proc.pid))
             timer.daemon = True
             timer.start()
@@ -609,11 +741,17 @@ class CodexAdapter(BaseAdapter):
                         continue
                     et = ev.get("type")
                     if et == "thread.started" and ev.get("thread_id"):
+                        old_sid = target_sid
                         real_sid = str(ev["thread_id"]).strip()
                         target_sid = real_sid
+                        bound_sids.add(real_sid)
+                        if old_sid:
+                            _LIVE_BUFFERS.pop(old_sid, None)
                         _LIVE_BUFFERS.setdefault(real_sid, {"content": "", "reasoning": ""})
                         with _JOBS_LOCK:
                             _JOBS[job_id]["session_id"] = real_sid
+                            if old_sid and _SESSION_JOB.get(old_sid) == job_id:
+                                _SESSION_JOB.pop(old_sid, None)
                             _SESSION_JOB[real_sid] = job_id
                         if is_new:
                             self._update_meta(real_sid, cwd=run_cwd, model=run_model, effort=run_effort, permission_mode=run_perm, updated_at=time.time(), title=(text.splitlines()[0][:50] if text else "Codex 新对话"))
@@ -639,6 +777,10 @@ class CodexAdapter(BaseAdapter):
                             if et == "item.completed":
                                 EVENT_BUS.publish(sess_chan, "session_updated", {"session_id": target_sid})
 
+            with _JOBS_LOCK:
+                aborted_now = bool((_JOBS.get(job_id) or {}).get("aborted"))
+            if aborted_now and proc.poll() is None:
+                kill_proc_tree(proc.pid)
             rc = proc.wait()
             final_status = "done"
             final_error = None
@@ -668,7 +810,11 @@ class CodexAdapter(BaseAdapter):
         finally:
             if timer:
                 timer.cancel()
+            close_proc_pipes(proc)
             _LIVE_BUFFERS.pop(target_sid, None)
+            for bs in bound_sids:
+                if bs:
+                    _LIVE_BUFFERS.pop(bs, None)
             end_status = "idle"
             with _JOBS_LOCK:
                 j = _JOBS.get(job_id) or {}
@@ -680,12 +826,16 @@ class CodexAdapter(BaseAdapter):
                     _SESSION_JOB.pop(target_sid, None)
                 if _SESSION_JOB.get(session_id) == job_id:
                     _SESSION_JOB.pop(session_id, None)
+                for bs in bound_sids:
+                    if bs and _SESSION_JOB.get(bs) == job_id:
+                        _SESSION_JOB.pop(bs, None)
             EVENT_BUS.publish("global", "session_status", {
                 "agent": "codex", "session_id": target_sid, "job_id": job_id, "status": end_status,
             })
 
     def _enqueue(self, sid: str, text: str, is_new: bool = False, **kw: Any) -> tuple[int, dict[str, Any]]:
         with _JOBS_LOCK:
+            prune_jobs_dict(_JOBS)
             if not is_new and sid in _SESSION_JOB:
                 return 409, {"error": "当前会话仍有任务正在运行，请稍候或先点击停止"}
             jid = secrets.token_hex(8)
@@ -735,6 +885,18 @@ class CodexAdapter(BaseAdapter):
         if pid:
             kill_proc_tree(pid)
         return 200, {"ok": True, "aborted": bool(jid)}
+
+    def abort_job(self, jid: str) -> tuple[int, dict[str, Any]]:
+        pid = None
+        with _JOBS_LOCK:
+            job = _JOBS.get(jid)
+            found = bool(job)
+            if job:
+                job["aborted"] = True
+                pid = job.get("pid")
+        if pid:
+            kill_proc_tree(pid)
+        return 200, {"ok": True, "aborted": found}
 
     def rename_session(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         title = str(body.get("title") or "").strip()[:80]
@@ -913,3 +1075,34 @@ class CodexAdapter(BaseAdapter):
             _add(str(p))
         _add(str(Path.home()))
         return 200, {"workspaces": dirs[:30], "default": _default_cwd()}
+
+    def session_fingerprint(self, sid: str) -> Any:
+        try:
+            with _CACHE_LOCK:
+                fp = _SID_PATH_CACHE.get(sid)
+            if fp is None or not fp.is_file():
+                fp = self._find_rollout(sid)
+                if fp is not None:
+                    with _CACHE_LOCK:
+                        _SID_PATH_CACHE[sid] = fp
+                        prune_dict_fifo(_SID_PATH_CACHE, max_size=200)
+            return (stat_sig(fp), sqlite_sig(STATE_DB), stat_sig(META_FILE))
+        except Exception:
+            return None
+
+    def sessions_fingerprint(self) -> Any:
+        try:
+            count = 0
+            max_mtime = 0
+            total_size = 0
+            if SESSIONS_DIR.is_dir():
+                for p in SESSIONS_DIR.rglob("rollout-*.jsonl"):
+                    sig = stat_sig(p)
+                    if sig is not None:
+                        count += 1
+                        if sig[0] > max_mtime:
+                            max_mtime = sig[0]
+                        total_size += sig[1]
+            return (sqlite_sig(STATE_DB), stat_sig(META_FILE), (count, max_mtime, total_size))
+        except Exception:
+            return None

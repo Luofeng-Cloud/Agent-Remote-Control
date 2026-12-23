@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import html
 import http.server
 import json
 import mimetypes
@@ -13,6 +15,7 @@ import queue
 import re
 import socketserver
 import sys
+import threading
 import time
 import traceback
 import urllib.parse
@@ -25,6 +28,7 @@ if str(APP_DIR) not in sys.path:
 
 ENV_FILE = APP_DIR / ".env"
 WEB_DIST_DIR = APP_DIR / "web" / "dist"
+WEB_STATIC_DIR = APP_DIR / "web" / "static"
 UPLOADS_DIR = APP_DIR / "uploads"
 
 from shared.auth import (  # noqa: E402
@@ -34,7 +38,7 @@ from shared.auth import (  # noqa: E402
     is_rate_limited,
     load_credentials,
     make_cookie,
-    parse_request_user,
+    parse_request_auth,
     record_login_fail,
     verify_login,
 )
@@ -47,13 +51,20 @@ from shared.files import (  # noqa: E402
     serve_file,
 )
 from shared.proc import kill_proc_tree, parse_env_file, pid_alive  # noqa: E402
+from shared.queue import QUEUE_MANAGER  # noqa: E402
+from shared.checkpoints import CHECKPOINT_MANAGER  # noqa: E402
 
 ADAPTER_SPECS = [
-    ("hermes", "adapters.hermes", "HermesAdapter"),
-    ("mimo", "adapters.mimo", "MimoAdapter"),
+    ("antigravity", "adapters.antigravity", "AntigravityAdapter"),
     ("claude", "adapters.claude", "ClaudeAdapter"),
     ("codex", "adapters.codex", "CodexAdapter"),
+    ("deepseek", "adapters.deepseek", "DeepSeekAdapter"),
+    ("hermes", "adapters.hermes", "HermesAdapter"),
     ("kimi", "adapters.kimi", "KimiAdapter"),
+    ("minimax", "adapters.minimax", "MinimaxAdapter"),
+    ("mimo", "adapters.mimo", "MimoAdapter"),
+    ("opencode", "adapters.opencode", "OpenCodeAdapter"),
+    ("workbuddy", "adapters.workbuddy", "WorkBuddyAdapter"),
 ]
 VALID_AGENTS = {spec[0] for spec in ADAPTER_SPECS}
 
@@ -63,16 +74,43 @@ RUNTIME_CFG: dict[str, Any] = {
     "mode": "multi",
     "single_agent": "",
     "enabled_agents": [],
-    "enabled_mode": "auto",
     "pid_file": APP_DIR / "arc2.pid",
     "log_file": APP_DIR / "arc2.log",
 }
 ADAPTERS: dict[str, Any] = {}
-AGENT_SUBPATHS = {"hermes", "mimo", "claude", "codex", "kimi"}
+AGENT_SUBPATHS = {spec[0] for spec in ADAPTER_SPECS}
 
 
 class _PayloadTooLarge(Exception):
     pass
+
+
+def _count_user_turns(ad: Any, sid: str) -> int | None:
+    try:
+        if hasattr(ad, "count_user_turns"):
+            res = ad.count_user_turns(sid)
+            if isinstance(res, int) and not isinstance(res, bool) and res >= 0:
+                return res
+            return None
+        code, res = ad.get_session(sid)
+        if code == 200 and isinstance(res, dict):
+            msgs = res.get("messages") or []
+            return sum(1 for m in msgs if isinstance(m, dict) and m.get("role") == "user")
+    except Exception:
+        pass
+    return None
+
+
+def _is_safe_sid(sid: str) -> bool:
+    if not sid or sid in (".", ".."):
+        return False
+    if any(ch in sid for ch in ("/", "\\", "*", "?", "[", "]")):
+        return False
+    if ".." in sid:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in sid):
+        return False
+    return True
 
 
 def _log_file() -> Path:
@@ -87,17 +125,56 @@ def _web_dir() -> Path:
     return WEB_DIST_DIR
 
 
+def _resolve_web_file(rel: str) -> Path | None:
+    clean = rel.lstrip("/")
+    if not clean or ".." in Path(clean).parts:
+        return None
+    for base in (WEB_DIST_DIR, WEB_STATIC_DIR):
+        try:
+            base_res = base.resolve()
+            fp = (base_res / clean).resolve()
+            fp.relative_to(base_res)
+            if fp.is_file():
+                return fp
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _versioned_icon(icon_rel: str, fallback_id: str = "") -> str:
+    rel = (icon_rel or (f"icons/{fallback_id}.png" if fallback_id else "")).strip()
+    if not rel:
+        return rel
+    fp = _resolve_web_file(rel)
+    try:
+        if fp is not None and fp.is_file():
+            v = int(fp.stat().st_mtime)
+            sep = "&" if "?" in rel else "?"
+            return f"{rel}{sep}v={v}"
+    except OSError:
+        pass
+    return rel
+
+
+def _all_versioned_icons() -> dict[str, str]:
+    return {aid: _versioned_icon(f"icons/{aid}.png", aid) for aid in sorted(AGENT_SUBPATHS)}
+
+
+_LOG_LOCK = threading.Lock()
+
+
 def log(msg: str) -> None:
     lf = _log_file()
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
-    try:
-        if lf.is_file() and lf.stat().st_size > 2 * 1024 * 1024:
-            bak = lf.with_suffix(lf.suffix + ".1")
-            lf.replace(bak)
-        with lf.open("a", encoding="utf-8", errors="replace") as f:
-            f.write(line)
-    except OSError:
-        pass
+    with _LOG_LOCK:
+        try:
+            if lf.is_file() and lf.stat().st_size > 2 * 1024 * 1024:
+                bak = lf.with_suffix(lf.suffix + ".1")
+                lf.replace(bak)
+            with lf.open("a", encoding="utf-8", errors="replace") as f:
+                f.write(line)
+        except OSError:
+            pass
 
 
 def _load_runtime_cfg(
@@ -132,16 +209,11 @@ def _load_runtime_cfg(
 
     enabled_raw = (env.get("ARC2_ENABLED_AGENTS") or os.environ.get("ARC2_ENABLED_AGENTS") or "").strip().lower()
     enabled_agents: list[str] = []
-    if not enabled_raw or enabled_raw == "auto":
-        enabled_mode = "auto"
-    elif enabled_raw == "all":
-        enabled_mode = "all"
-    else:
+    if enabled_raw and enabled_raw not in ("auto", "all"):
         for tok in re.split(r"[\s,;]+", enabled_raw):
             tok = tok.strip()
             if tok in VALID_AGENTS and tok not in enabled_agents:
                 enabled_agents.append(tok)
-        enabled_mode = "explicit" if enabled_agents else "auto"
 
     default_pid = APP_DIR / (f"arc2-{single_agent}.pid" if mode == "single" else "arc2.pid")
     default_log = APP_DIR / (f"arc2-{single_agent}.log" if mode == "single" else "arc2.log")
@@ -154,7 +226,6 @@ def _load_runtime_cfg(
         "mode": mode,
         "single_agent": single_agent,
         "enabled_agents": enabled_agents,
-        "enabled_mode": enabled_mode,
         "pid_file": pid_file,
         "log_file": log_file,
     }
@@ -164,8 +235,13 @@ def _build_adapters(
     mode: str,
     single_agent: str,
     enabled_agents: list[str] | None = None,
-    enabled_mode: str = "all",
 ) -> dict[str, Any]:
+    """Instantiate adapters for single mode or multi mode.
+
+    When ``enabled_agents`` is empty (``ARC2_ENABLED_AGENTS=auto`` or unset),
+    multi mode loads all registered adapters so unready agents stay visible in
+    the switcher and activate as soon as they are installed/logged in.
+    """
     adapters: dict[str, Any] = {}
     allowed = set(enabled_agents or [])
     for key, mod_name, cls_name in ADAPTER_SPECS:
@@ -254,8 +330,49 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         obj = json.loads(raw.decode("utf-8"))
         return obj if isinstance(obj, dict) else {}
 
+    def _authed_info(self) -> tuple[str | None, str]:
+        peer_ip = self.client_address[0] if self.client_address else ""
+        return parse_request_auth(self.headers, ENV_FILE, client_ip=peer_ip)
+
     def _authed_user(self) -> str | None:
-        return parse_request_user(self.headers, ENV_FILE)
+        return self._authed_info()[0]
+
+    @staticmethod
+    def _norm_host(host: str, scheme: str = "") -> str:
+        h = (host or "").strip().lower()
+        if scheme == "https" and h.endswith(":443"):
+            return h[:-4]
+        if scheme == "http" and h.endswith(":80"):
+            return h[:-3]
+        return h
+
+    def _check_post_csrf(self) -> tuple[bool, str]:
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            return False, "仅允许 application/json 请求"
+
+        fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if fetch_site and fetch_site not in ("same-origin", "none"):
+            return False, "拒绝跨站请求"
+
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            if origin.lower() == "null":
+                return False, "拒绝空 Origin 请求"
+            parsed = urllib.parse.urlparse(origin)
+            o_host = self._norm_host(parsed.netloc, parsed.scheme.lower())
+            if not o_host:
+                return False, "Origin 格式非法"
+            allowed_hosts: set[str] = set()
+            for hdr in ("Host", "X-Forwarded-Host"):
+                raw_h = (self.headers.get(hdr) or "").split(",", 1)[0].strip()
+                if raw_h:
+                    allowed_hosts.add(self._norm_host(raw_h, parsed.scheme.lower()))
+                    allowed_hosts.add(raw_h.lower())
+            if allowed_hosts and o_host not in allowed_hosts:
+                return False, "拒绝跨站 Origin 请求"
+
+        return True, ""
 
     def _normalize_req_path(self, raw_path: str) -> tuple[str, str]:
         p = raw_path.split("?", 1)[0]
@@ -265,9 +382,28 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             p = p[3:]
         return p, (raw_path.split("?", 1)[1] if "?" in raw_path else "")
 
+    def _sorted_adapters(self) -> list[tuple[Any, dict[str, Any]]]:
+        ads = list(ADAPTERS.values())
+
+        def _probe(ad: Any) -> tuple[Any, dict[str, Any]]:
+            try:
+                st = ad.health_info() or {}
+            except Exception as exc:
+                st = {"ok": False, "error": str(exc)}
+            return (ad, st)
+
+        if len(ads) <= 1:
+            items = [_probe(ad) for ad in ads]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(ads), 10)) as pool:
+                items = list(pool.map(_probe, ads))
+        items.sort(key=lambda pair: (0 if bool(pair[1].get("ok")) else 1, (pair[0].label or pair[0].id).lower()))
+        return items
+
     def _public_config(self) -> dict[str, Any]:
         mode = RUNTIME_CFG["mode"]
         single = RUNTIME_CFG["single_agent"]
+        ordered = self._sorted_adapters()
         brands = [
             {
                 "id": ad.id,
@@ -275,23 +411,25 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 "short_name": ad.short_name or ad.label,
                 "badge": ad.badge,
                 "accent": ad.accent,
-                "icon": ad.icon_path or f"icons/{ad.id}.png",
+                "icon": _versioned_icon(ad.icon_path or f"icons/{ad.id}.png", ad.id),
             }
-            for ad in ADAPTERS.values()
+            for ad, _ in ordered
         ]
         if mode == "single" and single in ADAPTERS:
             default_agent = single
         else:
             default_agent = ""
-            for ad in ADAPTERS.values():
-                try:
-                    if (ad.health_info() or {}).get("ok"):
+            for ad, st in ordered:
+                if ad.id == "antigravity" and st.get("ok"):
+                    default_agent = ad.id
+                    break
+            if not default_agent:
+                for ad, st in ordered:
+                    if st.get("ok"):
                         default_agent = ad.id
                         break
-                except Exception:
-                    continue
             if not default_agent:
-                default_agent = brands[0]["id"] if brands else "hermes"
+                default_agent = brands[0]["id"] if brands else "antigravity"
         return {
             "version": "2.1",
             "mode": mode,
@@ -306,7 +444,7 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         if mode == "single" and single in ADAPTERS:
             ad = ADAPTERS[single]
             name = f"{ad.short_name or ad.label} Remote"
-            icon = f"icons/{ad.id}.png"
+            icon = _versioned_icon(f"icons/{ad.id}.png", ad.id)
             return {
                 "name": name,
                 "short_name": ad.short_name or ad.label,
@@ -331,13 +469,49 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             "background_color": "#151513",
             "theme_color": "#151513",
             "icons": [
-                {"src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
-                {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+                {"src": _versioned_icon("icon-192.png"), "sizes": "192x192", "type": "image/png", "purpose": "any"},
+                {"src": _versioned_icon("icon-512.png"), "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
             ],
         }
 
-    def _serve_static(self, rel_path: str) -> bool:
-        web_dir = _web_dir().resolve()
+    def _render_index_html(self, raw: bytes, rel_path: str, query: str = "") -> bytes:
+        icon_map = _all_versioned_icons()
+        initial_agent = ""
+        if RUNTIME_CFG["mode"] == "single" and RUNTIME_CFG["single_agent"] in icon_map:
+            initial_agent = RUNTIME_CFG["single_agent"]
+        if not initial_agent:
+            qs = urllib.parse.parse_qs(query, keep_blank_values=False)
+            q_agent = (qs.get("agent") or [""])[0]
+            if q_agent in icon_map:
+                initial_agent = q_agent
+        if not initial_agent:
+            seg = rel_path.lstrip("/").replace("v2/", "", 1).split("/", 1)[0]
+            if seg in icon_map:
+                initial_agent = seg
+        if not initial_agent:
+            initial_agent = "antigravity"
+        initial_icon = icon_map.get(initial_agent) or _versioned_icon("icons/antigravity.png", "antigravity")
+        ad = ADAPTERS.get(initial_agent)
+        page_title = ""
+        if ad is not None:
+            if RUNTIME_CFG["mode"] == "single":
+                page_title = f"{ad.label} Remote"
+            elif self._authed_user():
+                page_title = f"{ad.label} · ARC"
+        text = raw.decode("utf-8", errors="replace")
+        if page_title:
+            text = text.replace(
+                "<title>Agent Remote Control</title>",
+                f"<title>{html.escape(page_title)}</title>",
+            )
+        text = text.replace('href="icons/antigravity.png"', f'href="{initial_icon}"')
+        text = text.replace(
+            "window.__ARC_ICONS__={};",
+            f"window.__ARC_ICONS__={json.dumps(icon_map, ensure_ascii=False)};",
+        )
+        return text.encode("utf-8")
+
+    def _serve_static(self, rel_path: str, query: str = "") -> bool:
         clean = rel_path.lstrip("/")
         if clean in ("", *AGENT_SUBPATHS) or any(clean == f"{a}/" for a in AGENT_SUBPATHS):
             clean = "index.html"
@@ -347,18 +521,9 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 break
         if ".." in Path(clean).parts:
             return False
-        fp = (web_dir / clean).resolve()
-        try:
-            fp.relative_to(web_dir)
-        except ValueError:
+        fp = _resolve_web_file(clean)
+        if fp is None:
             return False
-        if not fp.is_file():
-            # SPA route fallback for paths without file extension
-            if "." not in Path(clean).name:
-                fp = (web_dir / "index.html").resolve()
-                clean = "index.html"
-            if not fp.is_file():
-                return False
         ext = fp.suffix.lower()
         mime_map = {
             ".html": "text/html; charset=utf-8",
@@ -378,14 +543,33 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         ct = mime_map.get(ext) or (mimetypes.guess_type(str(fp))[0] or "application/octet-stream")
         if clean.startswith("assets/"):
             cache = "public, max-age=31536000, immutable"
-        elif clean in ("index.html", "sw.js", "manifest.webmanifest"):
+        elif clean.startswith("icons/") or clean in (
+            "index.html",
+            "sw.js",
+            "manifest.webmanifest",
+            "favicon.ico",
+            "icon-192.png",
+            "icon-512.png",
+        ):
             cache = "no-cache, must-revalidate"
         else:
             cache = "public, max-age=604800"
-        self._send_bytes(200, ct, fp.read_bytes(), cache_control=cache)
+        data = fp.read_bytes()
+        if clean == "index.html":
+            data = self._render_index_html(data, rel_path, query)
+        self._send_bytes(200, ct, data, cache_control=cache)
         return True
 
-    def _stream_sse(self, channel: str, initial_event: str, initial_data: Any) -> None:
+    def _stream_sse(
+        self,
+        channel: str,
+        initial_event: str,
+        initial_data: Any,
+        *,
+        poll_fn: Any = None,
+        poll_interval: float = 1.5,
+    ) -> None:
+        self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache, no-transform")
@@ -395,17 +579,45 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
 
         sub_q = EVENT_BUS.subscribe(channel)
         try:
-            self.wfile.write(format_sse(initial_event, initial_data))
+            payload = initial_data() if callable(initial_data) else initial_data
+            if isinstance(payload, tuple) and len(payload) == 2 and isinstance(initial_event, str):
+                ev_name, ev_data = payload
+                self.wfile.write(format_sse(str(ev_name), ev_data))
+            else:
+                self.wfile.write(format_sse(initial_event, payload))
             self.wfile.flush()
+            now = time.monotonic()
+            last_ping = now
+            next_poll = now + poll_interval
             while True:
+                now = time.monotonic()
+                ping_left = max(0.05, 15.0 - (now - last_ping))
+                if poll_fn is not None:
+                    wait_sec = max(0.05, min(ping_left, next_poll - now))
+                else:
+                    wait_sec = ping_left
                 try:
-                    msg = sub_q.get(timeout=15.0)
+                    msg = sub_q.get(timeout=wait_sec)
                     frame = format_sse(msg["event"], msg["data"], event_id=msg.get("id"))
                     self.wfile.write(frame)
                     self.wfile.flush()
+                    last_ping = time.monotonic()
                 except queue.Empty:
-                    self.wfile.write(b": ping\n\n")
-                    self.wfile.flush()
+                    now = time.monotonic()
+                    if poll_fn is not None and now >= next_poll:
+                        next_poll = now + poll_interval
+                        try:
+                            polled = poll_fn()
+                        except Exception:
+                            polled = None
+                        if polled is not None:
+                            self.wfile.write(format_sse(polled[0], polled[1]))
+                            self.wfile.flush()
+                            last_ping = now
+                    if time.monotonic() - last_ping >= 15.0:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                        last_ping = time.monotonic()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
             return
         finally:
@@ -418,12 +630,19 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             q = lambda k, d="": (qs.get(k) or [d])[0]
 
             if path == "/api/health":
+                if q("quick", "").lower() in ("1", "true"):
+                    return self._json(200, {
+                        "ok": True,
+                        "version": "2.1",
+                        "mode": RUNTIME_CFG["mode"],
+                        "single_agent": RUNTIME_CFG["single_agent"],
+                    })
                 return self._json(200, {
                     "ok": True,
                     "version": "2.1",
                     "mode": RUNTIME_CFG["mode"],
                     "single_agent": RUNTIME_CFG["single_agent"],
-                    "agents": {k: ad.health_info() for k, ad in ADAPTERS.items()},
+                    "agents": {ad.id: st for ad, st in self._sorted_adapters()},
                 })
 
             if path == "/api/config":
@@ -434,10 +653,11 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 return self._send_bytes(200, "application/manifest+json; charset=utf-8", raw, cache_control="no-cache, must-revalidate")
 
             if path == "/api/me":
-                user = self._authed_user()
+                user, auth_method = self._authed_info()
                 return self._json(200, {
                     "authenticated": bool(user),
                     "user": user or "",
+                    "auth_method": auth_method,
                     "version": "2.1",
                     "mode": RUNTIME_CFG["mode"],
                     "single_agent": RUNTIME_CFG["single_agent"],
@@ -457,9 +677,19 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 return
 
-            if self._serve_static(path):
+            if self._serve_static(path, query):
+                return
+            raw_p = self.path.split("?", 1)[0]
+            if not path.startswith("/api/") and "." not in Path(path.rstrip("/") or "/").name:
+                target = ("/v2/" if (raw_p == "/v2" or raw_p.startswith("/v2/")) else "/") + (f"?{query}" if query else "")
+                self.send_response(302)
+                self.send_header("Location", target)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
                 return
             self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+            return
         except Exception as exc:
             log(f"GET error {self.path}: {traceback.format_exc()}")
             try:
@@ -470,10 +700,15 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             path, _ = self._normalize_req_path(self.path)
+            csrf_ok, csrf_err = self._check_post_csrf()
+            if not csrf_ok:
+                self.close_connection = True
+                return self._json(403, {"error": csrf_err}, extra={"Connection": "close"})
             try:
                 body = self._read_json()
             except _PayloadTooLarge:
-                return self._json(413, {"error": "请求体过大"})
+                self.close_connection = True
+                return self._json(413, {"error": "请求体过大"}, extra={"Connection": "close"})
             except Exception:
                 return self._json(400, {"error": "JSON 解析失败"})
 
@@ -518,6 +753,8 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 return self._json(code, res)
 
             return self._handle_api_post(path, body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+            return
         except Exception as exc:
             log(f"POST error {self.path}: {traceback.format_exc()}")
             try:
@@ -527,14 +764,53 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_api_get(self, path: str, q: Any) -> None:
         if path == "/api/events":
-            active = {k: sorted(ad.active_session_ids()) for k, ad in ADAPTERS.items()}
-            return self._stream_sse("global", "connected", {"ok": True, "active": active})
+            watch_agent = q("agent", "").strip()
+            if watch_agent in ADAPTERS:
+                ad_w = ADAPTERS[watch_agent]
+                fp_box: dict[str, Any] = {"fp": None}
+
+                def _init_events() -> dict[str, Any]:
+                    try:
+                        fp_box["fp"] = ad_w.sessions_fingerprint()
+                    except Exception:
+                        fp_box["fp"] = None
+                    cur_active = {k: sorted(ad.active_session_ids()) for k, ad in ADAPTERS.items()}
+                    return {"ok": True, "active": cur_active}
+
+                def _poll_list() -> tuple[str, dict[str, Any]] | None:
+                    try:
+                        cur_fp = ad_w.sessions_fingerprint()
+                    except Exception:
+                        return None
+                    if cur_fp is not None and cur_fp != fp_box["fp"]:
+                        fp_box["fp"] = cur_fp
+                        return ("sessions_changed", {"agent": watch_agent})
+                    return None
+
+                return self._stream_sse(
+                    "global",
+                    "connected",
+                    _init_events,
+                    poll_fn=_poll_list,
+                    poll_interval=2.5,
+                )
+
+            def _init_events_all() -> dict[str, Any]:
+                cur_active = {k: sorted(ad.active_session_ids()) for k, ad in ADAPTERS.items()}
+                return {"ok": True, "active": cur_active}
+
+            return self._stream_sse("global", "connected", _init_events_all)
 
         if path == "/api/agents":
+            agents_payload = []
+            for ad, st in self._sorted_adapters():
+                m = ad.meta(status=st)
+                m["icon"] = _versioned_icon(m.get("icon") or f"icons/{ad.id}.png", ad.id)
+                agents_payload.append(m)
             return self._json(200, {
                 "mode": RUNTIME_CFG["mode"],
                 "single_agent": RUNTIME_CFG["single_agent"],
-                "agents": [ad.meta() for ad in ADAPTERS.values()],
+                "agents": agents_payload,
             })
 
         if path == "/api/file" or path.startswith("/api/file/"):
@@ -590,10 +866,50 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             if not ad:
                 return self._json(404, {"error": "未知或未启用的 Agent"})
             sid = urllib.parse.unquote(m.group(2))
-            code, snap = ad.get_session(sid)
-            if code != 200:
-                snap = {"error": snap.get("error", "会话不存在"), "session": {"id": sid, "status": "idle"}, "messages": []}
-            return self._stream_sse(f"session:{agent_key}:{sid}", "snapshot", snap)
+            if not _is_safe_sid(sid):
+                return self._json(400, {"error": "非法会话 ID"})
+            sess_fp_box: dict[str, Any] = {"fp": None}
+
+            def _init_session() -> dict[str, Any]:
+                try:
+                    sess_fp_box["fp"] = ad.session_fingerprint(sid)
+                except Exception:
+                    sess_fp_box["fp"] = None
+                c, s_snap = ad.get_session(sid)
+                if c != 200:
+                    s_snap = {"error": s_snap.get("error", "会话不存在"), "session": {"id": sid, "status": "idle"}, "messages": []}
+                elif isinstance(s_snap, dict):
+                    s_snap["queue"] = QUEUE_MANAGER.snapshot(agent_key, sid)
+                return s_snap
+
+            def _poll_session() -> tuple[str, Any] | None:
+                try:
+                    is_arc_active = sid in ad.active_session_ids()
+                    cur_fp = ad.session_fingerprint(sid)
+                except Exception:
+                    return None
+                if is_arc_active:
+                    sess_fp_box["fp"] = cur_fp
+                    return None
+                if cur_fp is not None and cur_fp != sess_fp_box["fp"]:
+                    sess_fp_box["fp"] = cur_fp
+                    try:
+                        c, new_snap = ad.get_session(sid)
+                    except Exception:
+                        return None
+                    if c == 200:
+                        if isinstance(new_snap, dict):
+                            new_snap["queue"] = QUEUE_MANAGER.snapshot(agent_key, sid)
+                        return ("snapshot", new_snap)
+                return None
+
+            return self._stream_sse(
+                f"session:{agent_key}:{sid}",
+                "snapshot",
+                _init_session,
+                poll_fn=_poll_session,
+                poll_interval=1.2,
+            )
 
         m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/sessions/([^/]+)/changes", path)
         if m:
@@ -601,25 +917,68 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             if not ad:
                 return self._json(404, {"error": "未知或未启用的 Agent"})
             sid = urllib.parse.unquote(m.group(2))
+            if not _is_safe_sid(sid):
+                return self._json(400, {"error": "非法会话 ID"})
             code, res = ad.get_changes(sid)
             return self._json(code, res)
 
-        m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/sessions/([^/]+)", path)
+        m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/sessions/([^/]+)/rewind-preview", path)
         if m:
-            ad = ADAPTERS.get(m.group(1))
+            agent_key = m.group(1)
+            ad = ADAPTERS.get(agent_key)
+            if not ad:
+                return self._json(404, {"error": "未知或未启用的 Agent"})
+            if not ad.capabilities().get("rewind"):
+                return self._json(400, {"error": "该 Agent 暂不支持原地撤回历史对话"})
+            sid = urllib.parse.unquote(m.group(2))
+            if not _is_safe_sid(sid):
+                return self._json(400, {"error": "非法会话 ID"})
+            ti_val = body.get("turn_index")
+            if isinstance(ti_val, bool) or ti_val is None:
+                return self._json(400, {"error": "缺少或无效的轮次索引"})
+            try:
+                turn_index = int(str(ti_val).strip())
+            except (ValueError, TypeError):
+                return self._json(400, {"error": "无效的轮次索引"})
+            if turn_index < 0:
+                return self._json(400, {"error": "缺少轮次索引"})
+            return self._json(200, CHECKPOINT_MANAGER.preview_restore(agent_key, sid, turn_index))
+
+        m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/sessions/([^/]+)/queue", path)
+        if m:
+            agent_key = m.group(1)
+            ad = ADAPTERS.get(agent_key)
             if not ad:
                 return self._json(404, {"error": "未知或未启用的 Agent"})
             sid = urllib.parse.unquote(m.group(2))
+            if not _is_safe_sid(sid):
+                return self._json(400, {"error": "非法会话 ID"})
+            return self._json(200, QUEUE_MANAGER.snapshot(agent_key, sid))
+
+        m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/sessions/([^/]+)", path)
+        if m:
+            agent_key = m.group(1)
+            ad = ADAPTERS.get(agent_key)
+            if not ad:
+                return self._json(404, {"error": "未知或未启用的 Agent"})
+            sid = urllib.parse.unquote(m.group(2))
+            if not _is_safe_sid(sid):
+                return self._json(400, {"error": "非法会话 ID"})
             code, res = ad.get_session(sid)
+            if code == 200 and isinstance(res, dict):
+                res["queue"] = QUEUE_MANAGER.snapshot(agent_key, sid)
             return self._json(code, res)
 
         m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/jobs/([^/]+)", path)
         if m:
-            ad = ADAPTERS.get(m.group(1))
+            agent_key = m.group(1)
+            ad = ADAPTERS.get(agent_key)
             if not ad:
                 return self._json(404, {"error": "未知或未启用的 Agent"})
             jid = urllib.parse.unquote(m.group(2))
             code, res = ad.get_job(jid)
+            if code == 200 and isinstance(res, dict) and res.get("session_id"):
+                CHECKPOINT_MANAGER.bind_job_session(agent_key, jid, str(res["session_id"]))
             return self._json(code, res)
 
         m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/models", path)
@@ -641,25 +1000,122 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         return self._json(404, {"error": "接口不存在"})
 
     def _handle_api_post(self, path: str, body: dict[str, Any]) -> None:
-        m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/conversations", path)
+        m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/jobs/([^/]+)/abort", path)
         if m:
             ad = ADAPTERS.get(m.group(1))
             if not ad:
                 return self._json(404, {"error": "未知或未启用的 Agent"})
-            code, res = ad.new_conversation(body)
+            jid = urllib.parse.unquote(m.group(2))
+            if not _is_safe_sid(jid):
+                return self._json(400, {"error": "非法任务 ID"})
+            code, res = ad.abort_job(jid)
             return self._json(code, res)
 
-        m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/sessions/([^/]+)/(send|abort|rename|archive|pin|model|reasoning)", path)
+        m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/conversations", path)
         if m:
-            ad = ADAPTERS.get(m.group(1))
+            agent_key = m.group(1)
+            ad = ADAPTERS.get(agent_key)
+            if not ad:
+                return self._json(404, {"error": "未知或未启用的 Agent"})
+            snap = None
+            if ad.capabilities().get("rewind"):
+                snap = CHECKPOINT_MANAGER.capture_snapshot(str(body.get("cwd") or ""))
+            code, res = ad.new_conversation(body)
+            if code == 200 and isinstance(res, dict):
+                if res.get("session_id"):
+                    QUEUE_MANAGER.record_sent(agent_key, str(res["session_id"]), body)
+                    if snap is not None:
+                        CHECKPOINT_MANAGER.bind_turn(agent_key, str(res["session_id"]), 0, snap, str(body.get("text") or "")[:60])
+                elif res.get("job_id") and snap is not None:
+                    CHECKPOINT_MANAGER.stage_job(agent_key, str(res["job_id"]), snap, str(body.get("text") or "")[:60])
+            return self._json(code, res)
+
+        m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/sessions/([^/]+)/queue/(pause|resume|clear|remove|prioritize|send-now)", path)
+        if m:
+            agent_key = m.group(1)
+            ad = ADAPTERS.get(agent_key)
             if not ad:
                 return self._json(404, {"error": "未知或未启用的 Agent"})
             sid = urllib.parse.unquote(m.group(2))
+            if not _is_safe_sid(sid):
+                return self._json(400, {"error": "非法会话 ID"})
+            qact = m.group(3)
+            item_id = str(body.get("item_id") or "").strip()
+            if qact == "pause":
+                code, res = QUEUE_MANAGER.pause(agent_key, sid)
+            elif qact == "resume":
+                code, res = QUEUE_MANAGER.resume(agent_key, sid)
+            elif qact == "clear":
+                code, res = QUEUE_MANAGER.clear(agent_key, sid)
+            elif qact == "remove":
+                code, res = QUEUE_MANAGER.remove(agent_key, sid, item_id)
+            elif qact == "prioritize":
+                code, res = QUEUE_MANAGER.prioritize(agent_key, sid, item_id)
+            else:
+                code, res = QUEUE_MANAGER.send_now(agent_key, sid, item_id, ad)
+            return self._json(code, res)
+
+        m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/sessions/([^/]+)/rewind-preview", path)
+        if m:
+            agent_key = m.group(1)
+            ad = ADAPTERS.get(agent_key)
+            if not ad:
+                return self._json(404, {"error": "未知或未启用的 Agent"})
+            if not ad.capabilities().get("rewind"):
+                return self._json(400, {"error": "该 Agent 暂不支持原地撤回历史对话"})
+            sid = urllib.parse.unquote(m.group(2))
+            if not _is_safe_sid(sid):
+                return self._json(400, {"error": "非法会话 ID"})
+            ti_val = body.get("turn_index")
+            if isinstance(ti_val, bool) or ti_val is None:
+                return self._json(400, {"error": "缺少或无效的轮次索引"})
+            try:
+                turn_index = int(str(ti_val).strip())
+            except (ValueError, TypeError):
+                return self._json(400, {"error": "无效的轮次索引"})
+            if turn_index < 0:
+                return self._json(400, {"error": "缺少轮次索引"})
+            return self._json(200, CHECKPOINT_MANAGER.preview_restore(agent_key, sid, turn_index))
+
+        m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/sessions/([^/]+)/queue", path)
+        if m:
+            agent_key = m.group(1)
+            ad = ADAPTERS.get(agent_key)
+            if not ad:
+                return self._json(404, {"error": "未知或未启用的 Agent"})
+            sid = urllib.parse.unquote(m.group(2))
+            if not _is_safe_sid(sid):
+                return self._json(400, {"error": "非法会话 ID"})
+            code, res = QUEUE_MANAGER.enqueue(agent_key, sid, body)
+            return self._json(code, res)
+
+        m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/sessions/([^/]+)/(send|abort|rename|archive|pin|model|reasoning|rewind)", path)
+        if m:
+            agent_key = m.group(1)
+            ad = ADAPTERS.get(agent_key)
+            if not ad:
+                return self._json(404, {"error": "未知或未启用的 Agent"})
+            sid = urllib.parse.unquote(m.group(2))
+            if not _is_safe_sid(sid):
+                return self._json(400, {"error": "非法会话 ID"})
             act = m.group(3)
             if act == "send":
+                cp_snap = None
+                cp_turn_idx: int | None = None
+                if ad.capabilities().get("rewind") and sid not in ad.active_session_ids():
+                    cp_turn_idx = _count_user_turns(ad, sid)
+                    cp_snap = CHECKPOINT_MANAGER.capture_snapshot(ad.get_session_cwd(sid))
                 code, res = ad.send_message(sid, body)
+                if code == 200:
+                    QUEUE_MANAGER.record_sent(agent_key, sid, body)
+                    if cp_snap is not None and cp_turn_idx is not None:
+                        CHECKPOINT_MANAGER.bind_turn(agent_key, sid, cp_turn_idx, cp_snap, str(body.get("text") or "")[:60])
             elif act == "abort":
+                queue_snap = QUEUE_MANAGER.on_manual_abort(agent_key, sid)
                 code, res = ad.abort_session(sid)
+                if isinstance(res, dict):
+                    res["last_sent"] = QUEUE_MANAGER.get_last_sent(agent_key, sid)
+                    res["queue"] = queue_snap
             elif act == "rename":
                 code, res = ad.rename_session(sid, body)
             elif act == "archive":
@@ -668,6 +1124,25 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 code, res = ad.pin_session(sid, body)
             elif act == "model":
                 code, res = ad.switch_model(sid, body)
+            elif act == "rewind":
+                if QUEUE_MANAGER.snapshot(agent_key, sid).get("items"):
+                    QUEUE_MANAGER.on_manual_abort(agent_key, sid, force=True)
+                code, res = ad.rewind_session(sid, body)
+                if code == 200:
+                    ti_val = body.get("turn_index")
+                    restore_files = bool(body.get("restore_files", False))
+                    if isinstance(ti_val, int) and not isinstance(ti_val, bool) and ti_val >= 0:
+                        if restore_files:
+                            fres = CHECKPOINT_MANAGER.restore_checkpoint(agent_key, sid, ti_val)
+                            if isinstance(res, dict):
+                                res["file_restore"] = fres
+                        else:
+                            CHECKPOINT_MANAGER.prune_from_turn(agent_key, sid, ti_val)
+                    EVENT_BUS.publish(f"session:{agent_key}:{sid}", "session_updated", {
+                        "session_id": sid,
+                        "rewound": True,
+                    })
+                    EVENT_BUS.publish("global", "sessions_changed", {"agent": agent_key})
             else:
                 code, res = ad.switch_effort(sid, body)
             return self._json(code, res)
@@ -749,12 +1224,11 @@ def main() -> None:
         RUNTIME_CFG["mode"],
         RUNTIME_CFG["single_agent"],
         RUNTIME_CFG["enabled_agents"],
-        enabled_mode=RUNTIME_CFG["enabled_mode"],
     )
+    QUEUE_MANAGER.start(lambda: ADAPTERS)
     load_credentials(ENV_FILE)
-    pid_file.write_text(str(os.getpid()), encoding="utf-8")
-
     srv = ThreadingHTTPServer((host, port), GatewayHandler)
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
     log(
         f"ARC Gateway listening on http://{host}:{port} pid={os.getpid()} "
         f"mode={RUNTIME_CFG['mode']} single={RUNTIME_CFG['single_agent'] or '-'} adapters={list(ADAPTERS.keys())}"

@@ -6,10 +6,13 @@ import type {
   ModelsResponse,
   PendingAttachment,
   SessionDetail,
+  SessionQueueState,
   SessionSummary,
   WorkspaceChanges,
   WorkspaceOption,
   ChatMessage,
+  LastSentPayload,
+  RewindPreview,
 } from '../types';
 
 export function getApiPrefix(): string {
@@ -67,7 +70,7 @@ export async function apiFetch<T = unknown>(
 
 export const api = {
   getConfig: () => apiFetch<AppConfig>('/api/config', { allow401: true }),
-  getMe: () => apiFetch<{ authenticated: boolean; user: string; mode: string; single_agent: string }>('/api/me', { allow401: true }),
+  getMe: () => apiFetch<{ authenticated: boolean; user: string; auth_method?: string; mode: string; single_agent: string }>('/api/me', { allow401: true }),
   login: (username: string, password: string) =>
     apiFetch<{ ok: boolean; user: string }>('/api/login', {
       method: 'POST',
@@ -77,21 +80,35 @@ export const api = {
   logout: () => apiFetch<{ ok: boolean }>('/api/logout', { method: 'POST', body: '{}' }),
   getAgents: () =>
     apiFetch<{ mode: string; single_agent: string; agents: AgentMeta[] }>('/api/agents'),
-  listSessions: (agent: AgentId, query = '', filter = '') => {
+  listSessions: (agent: AgentId, query = '', filter = '', signal?: AbortSignal) => {
     const qs = new URLSearchParams();
     if (query) qs.set('q', query);
     if (filter) qs.set('filter', filter);
-    return apiFetch<{ sessions: SessionSummary[] }>(`/api/a/${agent}/sessions?${qs.toString()}`);
+    const qstr = qs.toString();
+    return apiFetch<{ sessions: SessionSummary[] }>(
+      qstr ? `/api/a/${agent}/sessions?${qstr}` : `/api/a/${agent}/sessions`,
+      { signal }
+    );
   },
   getSession: (agent: AgentId, sid: string) =>
-    apiFetch<{ session: SessionDetail; messages: ChatMessage[] }>(
+    apiFetch<{ session: SessionDetail; messages: ChatMessage[]; queue?: SessionQueueState }>(
       `/api/a/${agent}/sessions/${encodeURIComponent(sid)}`
     ),
   getChanges: (agent: AgentId, sid: string) =>
     apiFetch<WorkspaceChanges>(`/api/a/${agent}/sessions/${encodeURIComponent(sid)}/changes`),
-  listModels: (agent: AgentId) => apiFetch<ModelsResponse>(`/api/a/${agent}/models`),
-  listWorkspaces: (agent: AgentId) =>
-    apiFetch<{ workspaces: WorkspaceOption[]; default: string }>(`/api/a/${agent}/workspaces`),
+  listModels: (agent: AgentId, signal?: AbortSignal) =>
+    apiFetch<ModelsResponse>(`/api/a/${agent}/models`, { signal }),
+  getJob: (agent: AgentId, jid: string) =>
+    apiFetch<{
+      id: string;
+      session_id?: string | null;
+      status: 'running' | 'done' | 'error';
+      error?: string | null;
+      started_at?: number | null;
+      ended_at?: number | null;
+    }>(`/api/a/${agent}/jobs/${encodeURIComponent(jid)}`),
+  listWorkspaces: (agent: AgentId, signal?: AbortSignal) =>
+    apiFetch<{ workspaces: WorkspaceOption[]; default: string }>(`/api/a/${agent}/workspaces`, { signal }),
   newConversation: (agent: AgentId, body: Record<string, unknown>) =>
     apiFetch<{ job_id: string; session_id?: string | null }>(`/api/a/${agent}/conversations`, {
       method: 'POST',
@@ -103,10 +120,55 @@ export const api = {
       body: JSON.stringify(body),
     }),
   abortSession: (agent: AgentId, sid: string) =>
-    apiFetch<{ ok: boolean }>(`/api/a/${agent}/sessions/${encodeURIComponent(sid)}/abort`, {
-      method: 'POST',
-      body: '{}',
-    }),
+    apiFetch<{ ok: boolean; aborted?: boolean; last_sent?: LastSentPayload | null; queue?: SessionQueueState }>(
+      `/api/a/${agent}/sessions/${encodeURIComponent(sid)}/abort`,
+      {
+        method: 'POST',
+        body: '{}',
+      }
+    ),
+  getQueue: (agent: AgentId, sid: string) =>
+    apiFetch<SessionQueueState>(`/api/a/${agent}/sessions/${encodeURIComponent(sid)}/queue`),
+  enqueueMessage: (agent: AgentId, sid: string, body: Record<string, unknown>) =>
+    apiFetch<{ ok: boolean; item: Record<string, unknown>; queue: SessionQueueState }>(
+      `/api/a/${agent}/sessions/${encodeURIComponent(sid)}/queue`,
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+  pauseQueue: (agent: AgentId, sid: string) =>
+    apiFetch<{ ok: boolean; queue: SessionQueueState }>(
+      `/api/a/${agent}/sessions/${encodeURIComponent(sid)}/queue/pause`,
+      { method: 'POST', body: '{}' }
+    ),
+  resumeQueue: (agent: AgentId, sid: string) =>
+    apiFetch<{ ok: boolean; queue: SessionQueueState }>(
+      `/api/a/${agent}/sessions/${encodeURIComponent(sid)}/queue/resume`,
+      { method: 'POST', body: '{}' }
+    ),
+  clearQueue: (agent: AgentId, sid: string) =>
+    apiFetch<{ ok: boolean; queue: SessionQueueState }>(
+      `/api/a/${agent}/sessions/${encodeURIComponent(sid)}/queue/clear`,
+      { method: 'POST', body: '{}' }
+    ),
+  removeQueuedItem: (agent: AgentId, sid: string, itemId: string) =>
+    apiFetch<{ ok: boolean; removed: Record<string, unknown>; queue: SessionQueueState }>(
+      `/api/a/${agent}/sessions/${encodeURIComponent(sid)}/queue/remove`,
+      { method: 'POST', body: JSON.stringify({ item_id: itemId }) }
+    ),
+  prioritizeQueuedItem: (agent: AgentId, sid: string, itemId: string) =>
+    apiFetch<{ ok: boolean; queue: SessionQueueState }>(
+      `/api/a/${agent}/sessions/${encodeURIComponent(sid)}/queue/prioritize`,
+      { method: 'POST', body: JSON.stringify({ item_id: itemId }) }
+    ),
+  sendNowQueuedItem: (agent: AgentId, sid: string, itemId: string) =>
+    apiFetch<{ ok: boolean; queue: SessionQueueState }>(
+      `/api/a/${agent}/sessions/${encodeURIComponent(sid)}/queue/send-now`,
+      { method: 'POST', body: JSON.stringify({ item_id: itemId }) }
+    ),
+  abortJob: (agent: AgentId, jid: string) =>
+    apiFetch<{ ok: boolean; aborted?: boolean }>(
+      `/api/a/${agent}/jobs/${encodeURIComponent(jid)}/abort`,
+      { method: 'POST', body: '{}' }
+    ),
   renameSession: (agent: AgentId, sid: string, title: string) =>
     apiFetch<{ ok: boolean; title: string }>(`/api/a/${agent}/sessions/${encodeURIComponent(sid)}/rename`, {
       method: 'POST',
@@ -132,6 +194,32 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  rewindSession: (
+    agent: AgentId,
+    sid: string,
+    rewindToken: string,
+    opts?: { fallbackText?: string; turnIndex?: number; restoreFiles?: boolean }
+  ) =>
+    apiFetch<{
+      ok: boolean;
+      text?: string;
+      removed_lines?: number;
+      removed_messages?: number;
+      files_rewound?: number;
+      file_restore?: { ok?: boolean; restored?: number; deleted?: number; error?: string };
+    }>(`/api/a/${agent}/sessions/${encodeURIComponent(sid)}/rewind`, {
+      method: 'POST',
+      body: JSON.stringify({
+        rewind_token: rewindToken,
+        fallback_text: opts?.fallbackText ?? '',
+        turn_index: opts?.turnIndex,
+        restore_files: Boolean(opts?.restoreFiles),
+      }),
+    }),
+  getRewindPreview: (agent: AgentId, sid: string, turnIndex: number) =>
+    apiFetch<RewindPreview>(
+      `/api/a/${agent}/sessions/${encodeURIComponent(sid)}/rewind-preview?turn_index=${turnIndex}`
+    ),
   listTree: (agent: AgentId, path = '') => {
     const qs = new URLSearchParams({ agent });
     if (path) qs.set('path', path);

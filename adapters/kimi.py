@@ -20,11 +20,22 @@ try:
 except ImportError:
     tomllib = None  # type: ignore[assignment]
 
-from .base import BaseAdapter
+from .base import BaseAdapter, stat_sig
 from shared.events import EVENT_BUS
 from shared.files import register_allowed_files
 from shared.paths import build_file_entry, extract_files_from_value, extract_paths_from_text
-from shared.proc import atomic_write_json, kill_proc_tree, parse_env_file, parse_extra_roots, read_json_safe
+from shared.proc import (
+    atomic_write_json,
+    close_proc_pipes,
+    kill_proc_tree,
+    parse_env_file,
+    parse_extra_roots,
+    popen_extra_kwargs,
+    prune_dict_fifo,
+    prune_jobs_dict,
+    read_json_safe,
+)
+from shared.rewind import atomic_write_lines, backup_file
 
 ARC2_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_ENV = ARC2_ROOT / ".env"
@@ -159,6 +170,15 @@ def _check_kimi_auth(cmd: list[str], ttl: float = 30.0) -> tuple[bool, str]:
             obj = read_json_safe(home / fn, {})
             if isinstance(obj, dict) and any(obj.get(tk) for tk in ("access_token", "refresh_token", "token", "api_key", "oauth")):
                 return True, fn
+        cred_dir = home / "credentials"
+        if cred_dir.is_dir():
+            try:
+                for cf in sorted(cred_dir.glob("*.json")):
+                    cobj = read_json_safe(cf, {})
+                    if isinstance(cobj, dict) and any(cobj.get(tk) for tk in ("access_token", "refresh_token", "token", "api_key", "oauth")):
+                        return True, f"credentials/{cf.name}"
+            except OSError:
+                pass
         tdata = _read_kimi_toml(home / "config.toml")
         if str(tdata.get("api_key") or "").strip():
             return True, "config.toml"
@@ -252,6 +272,13 @@ def _session_files(sdir: Path) -> tuple[Path | None, Path | None]:
     return state_file, transcript
 
 
+def _strip_system_reminders(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r"<system-reminder>[\s\S]*?</system-reminder>", "", text)
+    return cleaned.strip()
+
+
 def _extract_parts_text_and_think(
     content: Any,
     found_paths: list[str],
@@ -266,9 +293,10 @@ def _extract_parts_text_and_think(
             found_paths.append(p)
 
     if isinstance(content, str):
-        if content:
-            texts.append(content)
-            for p in extract_paths_from_text(content):
+        t = _strip_system_reminders(content)
+        if t:
+            texts.append(t)
+            for p in extract_paths_from_text(t):
                 _add_p(p)
         return texts, thinks
 
@@ -289,7 +317,7 @@ def _extract_parts_text_and_think(
             continue
         btype = str(blk.get("type") or "").lower()
         if btype == "text" or ("text" in blk and not btype):
-            t = str(blk.get("text") or "")
+            t = _strip_system_reminders(str(blk.get("text") or ""))
             if t:
                 texts.append(t)
                 for p in extract_paths_from_text(t):
@@ -333,6 +361,64 @@ def _register_file_entries(found_paths: list[str]) -> list[dict[str, Any]]:
     if files:
         register_allowed_files([f["path"] for f in files])
     return files
+
+
+def _find_kimi_turn_cut(lines: list[str], target_turn: int) -> tuple[int, str] | None:
+    turn_counter = 0
+    for line_idx, raw_line in enumerate(lines):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        msg_env = obj.get("message") if isinstance(obj.get("message"), dict) else None
+        ev_type = str(obj.get("type") or (msg_env.get("type") if msg_env else "") or "").strip()
+        if ev_type == "SubagentEvent":
+            continue
+        role_holder = msg_env if (msg_env and "role" in msg_env) else (obj if "role" in obj else None)
+        if role_holder is not None and not ev_type.startswith(("Turn", "Content", "Tool")):
+            role = str(role_holder.get("role") or "").lower()
+            if role in ("_system", "system", ""):
+                continue
+            if role == "user":
+                found_paths: list[str] = []
+                texts, _ = _extract_parts_text_and_think(role_holder.get("content"), found_paths)
+                body = "\n\n".join(x for x in texts if x.strip()).strip()
+                if body or found_paths:
+                    if turn_counter == target_turn:
+                        return line_idx, body
+                    turn_counter += 1
+            continue
+        payload_src = msg_env if (msg_env and "type" in msg_env) else obj
+        payload = payload_src.get("payload") if isinstance(payload_src.get("payload"), dict) else (
+            payload_src.get("data") if isinstance(payload_src.get("data"), dict) else payload_src
+        )
+        if ev_type in ("TurnBegin", "turn.prompt"):
+            u_in = payload.get("user_input") if isinstance(payload, dict) else None
+            if u_in is None and isinstance(payload, dict):
+                u_in = payload.get("prompt") or payload.get("content") or payload.get("text")
+            u_paths: list[str] = []
+            u_texts, _ = _extract_parts_text_and_think(u_in, u_paths)
+            u_body = "\n\n".join(x for x in u_texts if x.strip()).strip()
+            if u_body or u_paths:
+                if turn_counter == target_turn:
+                    return line_idx, u_body
+                turn_counter += 1
+        elif ev_type in ("context.append_message", "message") and isinstance(payload, dict):
+            role = str(payload.get("role") or "assistant").lower()
+            if role == "user":
+                u_paths2: list[str] = []
+                u_texts2, _ = _extract_parts_text_and_think(payload.get("content"), u_paths2)
+                u_body2 = "\n\n".join(x for x in u_texts2 if x.strip()).strip()
+                if u_body2 or u_paths2:
+                    if turn_counter == target_turn:
+                        return line_idx, u_body2
+                    turn_counter += 1
+    return None
 
 
 def _file_sig(p: Path | None) -> tuple[int, int] | None:
@@ -402,6 +488,7 @@ def _parse_session_dir(sdir: Path, hash_map: dict[str, str]) -> tuple[dict[str, 
     raw_msgs: list[dict[str, Any]] = []
     first_user = ""
     idx = 0
+    user_turn_idx = 0
 
     pending_asst: dict[str, Any] = {
         "texts": [],
@@ -509,7 +596,8 @@ def _parse_session_dir(sdir: Path, hash_map: dict[str, str]) -> tuple[dict[str, 
                     first_user = body.splitlines()[0][:60]
                 if body or files:
                     idx += 1
-                    raw_msgs.append({"id": idx, "role": "user", "content": body, "files": files, "timestamp": ts or None})
+                    raw_msgs.append({"id": idx, "role": "user", "content": body, "files": files, "timestamp": ts or None, "rewind_token": f"turn:{user_turn_idx}"})
+                    user_turn_idx += 1
                 for to in t_outs:
                     idx += 1
                     raw_msgs.append({"id": idx, "role": "tool", "tool_name": "tool_result", "content": to["content"][:5000], "is_error": to["is_error"]})
@@ -550,7 +638,8 @@ def _parse_session_dir(sdir: Path, hash_map: dict[str, str]) -> tuple[dict[str, 
                 first_user = u_body.splitlines()[0][:60]
             if u_body or u_files:
                 idx += 1
-                raw_msgs.append({"id": idx, "role": "user", "content": u_body, "files": u_files, "timestamp": ts or None})
+                raw_msgs.append({"id": idx, "role": "user", "content": u_body, "files": u_files, "timestamp": ts or None, "rewind_token": f"turn:{user_turn_idx}"})
+                user_turn_idx += 1
         elif ev_type == "TurnEnd":
             _flush_asst()
         elif ev_type == "ContentPart":
@@ -605,7 +694,8 @@ def _parse_session_dir(sdir: Path, hash_map: dict[str, str]) -> tuple[dict[str, 
                     first_user = u_body2.splitlines()[0][:60]
                 if u_body2 or u_paths2:
                     idx += 1
-                    raw_msgs.append({"id": idx, "role": "user", "content": u_body2, "files": _register_file_entries(u_paths2), "timestamp": ts or None})
+                    raw_msgs.append({"id": idx, "role": "user", "content": u_body2, "files": _register_file_entries(u_paths2), "timestamp": ts or None, "rewind_token": f"turn:{user_turn_idx}"})
+                    user_turn_idx += 1
             elif role == "assistant":
                 t_list, th_list = _extract_parts_text_and_think(payload.get("content"), pending_asst["paths"], tcs=pending_asst["tcs"])
                 pending_asst["texts"].extend(t_list)
@@ -627,9 +717,8 @@ def _parse_session_dir(sdir: Path, hash_map: dict[str, str]) -> tuple[dict[str, 
         "message_count": len(raw_msgs),
     }
     with _CACHE_LOCK:
-        if len(_SESSION_CACHE) > 300:
-            _SESSION_CACHE.clear()
         _SESSION_CACHE[cache_key] = (state_sig, trans_sig, meta_out, raw_msgs)
+        prune_dict_fifo(_SESSION_CACHE, max_size=100)
     return meta_out, raw_msgs
 
 
@@ -653,6 +742,7 @@ class KimiAdapter(BaseAdapter):
             "rename": True,
             "archive": True,
             "pin": True,
+            "rewind": True,
             "upload_file": True,
             "upload_image": True,
             "permission_modes": ["default", "yolo", "auto"],
@@ -840,18 +930,38 @@ class KimiAdapter(BaseAdapter):
             return 404, {"error": "会话不存在"}
 
         out_msgs = list(msgs)
+        total_user_turns = sum(1 for m in msgs if m.get("role") == "user")
         live = _LIVE_BUFFERS.get(sid)
         if live and (live.get("content") or live.get("reasoning")):
-            out_msgs.append({
-                "id": len(out_msgs) + 1,
-                "role": "assistant",
-                "content": live.get("content") or "",
-                "reasoning": live.get("reasoning") or None,
-                "streaming": True,
-                "files": [],
-            })
+            live_content = str(live.get("content") or "").strip()
+            live_reason = str(live.get("reasoning") or "").strip()
+            if live_content or live_reason:
+                already_persisted = False
+                for m in reversed(out_msgs):
+                    if m.get("role") == "user":
+                        break
+                    if m.get("role") == "assistant":
+                        mc = str(m.get("content") or "").strip()
+                        mr = str(m.get("reasoning") or "").strip()
+                        if (not live_content or live_content in mc or mc in live_content) and (
+                            not live_reason or live_reason in mr or mr in live_reason
+                        ):
+                            already_persisted = True
+                        break
+                if not already_persisted:
+                    out_msgs.append({
+                        "id": len(out_msgs) + 1,
+                        "role": "assistant",
+                        "content": live.get("content") or "",
+                        "reasoning": live.get("reasoning") or None,
+                        "streaming": True,
+                        "files": [],
+                    })
         with _JOBS_LOCK:
             active_jid = _SESSION_JOB.get(sid)
+        sliced_msgs = out_msgs[-250:]
+        visible_users = sum(1 for m in sliced_msgs if m.get("role") == "user")
+        user_turn_offset = max(0, total_user_turns - visible_users)
         return 200, {
             "session": {
                 "id": sid,
@@ -862,10 +972,92 @@ class KimiAdapter(BaseAdapter):
                 "git_branch": m_info.get("git_branch") or "",
                 "permission_mode": ov.get("permission_mode") or m_info.get("permission_mode") or _cfg("KIMI_PERMISSION_MODE", "default"),
                 "message_count": len(out_msgs),
+                "user_turn_offset": user_turn_offset,
                 "active_job_id": active_jid,
                 "status": "running" if active_jid else "idle",
             },
-            "messages": out_msgs[-250:],
+            "messages": sliced_msgs,
+        }
+
+    def count_user_turns(self, sid: str) -> int | None:
+        sdir = self._find_session_dir(sid)
+        if not sdir:
+            ov = self._load_meta().get(sid)
+            return 0 if ov else None
+        hash_map = _work_dir_hash_map(_kimi_homes())
+        m_info, msgs = _parse_session_dir(sdir, hash_map)
+        if not m_info:
+            return None
+        return sum(1 for m in msgs if m.get("role") == "user")
+
+    def rewind_session(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if sid in self.active_session_ids():
+            return 409, {"error": "当前会话正在运行，请先停止后再撤回"}
+        sdir = self._find_session_dir(sid)
+        if not sdir or not sdir.is_dir():
+            return 404, {"error": "会话目录不存在"}
+        token = str(body.get("rewind_token") or "").strip()
+        m = re.fullmatch(r"turn:(\d+)", token)
+        if not m:
+            return 400, {"error": "无效的撤回定位信息"}
+        target_turn = int(m.group(1))
+        cands: list[Path] = []
+        seen: set[str] = set()
+        for fp in (
+            sdir / "agents" / "main" / "wire.jsonl",
+            sdir / "wire.jsonl",
+            sdir / "agents" / "main" / "context.jsonl",
+            sdir / "context.jsonl",
+        ):
+            if fp.is_file():
+                k = os.path.normcase(str(fp))
+                if k not in seen:
+                    seen.add(k)
+                    cands.append(fp)
+        restored_text: str | None = None
+        touched: list[Path] = []
+        applied: list[tuple[Path, Path]] = []
+        for fp in cands:
+            try:
+                lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            found = _find_kimi_turn_cut(lines, target_turn)
+            if not found:
+                continue
+            cut_line, text_val = found
+            bak = backup_file("kimi", sid, fp, label=f"_{fp.stem}")
+            if bak is None:
+                for prev_fp, prev_bak in reversed(applied):
+                    try:
+                        shutil.copy2(prev_bak, prev_fp)
+                    except OSError:
+                        pass
+                return 500, {"error": "撤回前备份会话文件失败，已中止撤回操作"}
+            try:
+                atomic_write_lines(fp, lines[:cut_line])
+            except OSError as exc:
+                for prev_fp, prev_bak in reversed(applied + [(fp, bak)]):
+                    try:
+                        shutil.copy2(prev_bak, prev_fp)
+                    except OSError:
+                        pass
+                return 500, {"error": f"写回会话文件失败：{exc}"}
+            applied.append((fp, bak))
+            touched.append(fp)
+            if restored_text is None:
+                restored_text = text_val
+        if not touched:
+            return 404, {"error": "未找到对应的用户消息"}
+        with _CACHE_LOCK:
+            for ck in list(_SESSION_CACHE.keys()):
+                if ck == str(sdir) or ck.startswith(f"{sdir}:"):
+                    _SESSION_CACHE.pop(ck, None)
+        self._update_meta(sid, updated_at=time.time())
+        return 200, {
+            "ok": True,
+            "text": restored_text or str(body.get("fallback_text") or ""),
+            "files_rewound": len(touched),
         }
 
     def get_job(self, jid: str) -> tuple[int, dict[str, Any]]:
@@ -917,7 +1109,7 @@ class KimiAdapter(BaseAdapter):
             _JOBS[job_id]["session_id"] = None if is_new else target_sid
             _SESSION_JOB[target_sid] = job_id
 
-        if is_new:
+        if is_new and not target_sid.startswith("pending_"):
             self._update_meta(
                 target_sid,
                 cwd=run_cwd,
@@ -989,6 +1181,11 @@ class KimiAdapter(BaseAdapter):
             })
 
         try:
+            with _JOBS_LOCK:
+                if (_JOBS.get(job_id) or {}).get("aborted"):
+                    _JOBS[job_id]["status"] = "done"
+                    _LIVE_BUFFERS.pop(target_sid, None)
+                    return
             proc = subprocess.Popen(
                 cmd,
                 cwd=run_cwd,
@@ -996,10 +1193,17 @@ class KimiAdapter(BaseAdapter):
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                creationflags=0x08000000 if os.name == "nt" else 0,
+                **popen_extra_kwargs(),
             )
             with _JOBS_LOCK:
                 _JOBS[job_id]["pid"] = proc.pid
+                early_abort = bool((_JOBS.get(job_id) or {}).get("aborted"))
+            if early_abort:
+                kill_proc_tree(proc.pid)
+                proc.wait()
+                with _JOBS_LOCK:
+                    _JOBS[job_id]["status"] = "done"
+                return
 
             timer = threading.Timer(timeout_sec, lambda: kill_proc_tree(proc.pid))
             timer.daemon = True
@@ -1107,6 +1311,10 @@ class KimiAdapter(BaseAdapter):
                     elif ev_type in ("ToolResult", "tool_call_update", "TurnEnd"):
                         EVENT_BUS.publish(sess_chan, "session_updated", {"session_id": target_sid})
 
+            with _JOBS_LOCK:
+                aborted_now = bool((_JOBS.get(job_id) or {}).get("aborted"))
+            if aborted_now and proc.poll() is None:
+                kill_proc_tree(proc.pid)
             rc = proc.wait()
 
             if is_new and target_sid.startswith("pending_"):
@@ -1128,8 +1336,6 @@ class KimiAdapter(BaseAdapter):
                     if m_info and os.path.normcase(m_info.get("cwd") or "") == os.path.normcase(run_cwd):
                         best_sid = sdir.name
                         break
-                    if not best_sid:
-                        best_sid = sdir.name
                 if best_sid:
                     _rebind_sid(best_sid)
 
@@ -1147,7 +1353,8 @@ class KimiAdapter(BaseAdapter):
                     final_status = "error"
                 else:
                     _JOBS[job_id]["status"] = "done"
-            self._update_meta(target_sid, updated_at=time.time())
+            if not target_sid.startswith("pending_"):
+                self._update_meta(target_sid, updated_at=time.time())
             EVENT_BUS.publish(sess_chan, "done" if final_status != "error" else "error", {
                 "status": final_status,
                 "error": final_error,
@@ -1161,6 +1368,7 @@ class KimiAdapter(BaseAdapter):
         finally:
             if timer:
                 timer.cancel()
+            close_proc_pipes(proc)
             _LIVE_BUFFERS.pop(target_sid, None)
             end_status = "idle"
             with _JOBS_LOCK:
@@ -1182,6 +1390,7 @@ class KimiAdapter(BaseAdapter):
 
     def _enqueue(self, sid: str, text: str, is_new: bool = False, **kw: Any) -> tuple[int, dict[str, Any]]:
         with _JOBS_LOCK:
+            prune_jobs_dict(_JOBS)
             if not is_new and sid in _SESSION_JOB:
                 return 409, {"error": "当前会话仍有任务正在运行，请稍候或先点击停止"}
             jid = secrets.token_hex(8)
@@ -1242,6 +1451,18 @@ class KimiAdapter(BaseAdapter):
         if pid:
             kill_proc_tree(pid)
         return 200, {"ok": True, "aborted": bool(jid)}
+
+    def abort_job(self, jid: str) -> tuple[int, dict[str, Any]]:
+        pid = None
+        with _JOBS_LOCK:
+            job = _JOBS.get(jid)
+            found = bool(job)
+            if job:
+                job["aborted"] = True
+                pid = job.get("pid")
+        if pid:
+            kill_proc_tree(pid)
+        return 200, {"ok": True, "aborted": found}
 
     def rename_session(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         title = str(body.get("title") or "").strip()[:80]
@@ -1307,10 +1528,14 @@ class KimiAdapter(BaseAdapter):
                 if isinstance(models_tbl, dict):
                     for mk, mv in models_tbl.items():
                         if isinstance(mv, dict):
-                            mid = str(mv.get("model") or mk).strip()
+                            mid = str(mk or mv.get("model") or "").strip()
                             lbl = str(mv.get("display_name") or mv.get("name") or mid).strip()
                             _add_cfg_model(mid, lbl)
                             _collect_efforts(mv.get("support_efforts"))
+                            if not default_effort and default_model and str(mk).strip() == default_model and isinstance(mv.get("default_effort"), str):
+                                de = mv["default_effort"].strip().lower()
+                                if de:
+                                    default_effort = de
                         else:
                             _add_cfg_model(str(mk))
 
@@ -1372,14 +1597,13 @@ class KimiAdapter(BaseAdapter):
             if cmods:
                 groups.append({"provider": "custom", "name": "自定义模型", "models": cmods})
 
-        efforts = [{"value": e, "label": e.title()} for e in discovered_efforts]
         eff_default = default_model or KIMI_DEFAULT_MODELS[0][0]
         return 200, {
             "groups": groups,
             "default": eff_default,
-            "efforts": efforts,
-            "effort_levels": efforts,
-            "current_effort": default_effort if (efforts and default_effort) else "",
+            "efforts": [],
+            "effort_levels": [],
+            "current_effort": "",
         }
 
     def list_workspaces(self) -> tuple[int, dict[str, Any]]:
@@ -1409,3 +1633,31 @@ class KimiAdapter(BaseAdapter):
             _add(str(p))
         _add(str(Path.home()))
         return 200, {"workspaces": dirs[:30], "default": _default_cwd()}
+
+    def session_fingerprint(self, sid: str) -> Any:
+        try:
+            sdir = self._find_session_dir(sid)
+            if sdir is None:
+                return (None, None, stat_sig(META_FILE))
+            sf, tf = _session_files(sdir)
+            return (stat_sig(sf), stat_sig(tf), stat_sig(META_FILE))
+        except Exception:
+            return None
+
+    def sessions_fingerprint(self) -> Any:
+        try:
+            dirs = self._iter_session_dirs()[:30]
+            max_mtime = 0
+            max_size = 0
+            for sdir in dirs:
+                sf, tf = _session_files(sdir)
+                for f in (sf, tf):
+                    sig = stat_sig(f)
+                    if sig is not None:
+                        if sig[0] > max_mtime:
+                            max_mtime = sig[0]
+                        if sig[1] > max_size:
+                            max_size = sig[1]
+            return (len(dirs), max_mtime, max_size, stat_sig(META_FILE))
+        except Exception:
+            return None

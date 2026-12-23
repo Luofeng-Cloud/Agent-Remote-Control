@@ -1,4 +1,14 @@
-export type AgentId = 'hermes' | 'mimo' | 'claude' | 'codex' | 'kimi';
+export type AgentId =
+  | 'antigravity'
+  | 'claude'
+  | 'codex'
+  | 'deepseek'
+  | 'hermes'
+  | 'kimi'
+  | 'minimax'
+  | 'mimo'
+  | 'opencode'
+  | 'workbuddy';
 export type ColorSchemeMode = 'system' | 'light' | 'dark';
 export type DrawerTab = 'changes' | 'files' | 'preview';
 
@@ -26,6 +36,7 @@ export interface AgentCapabilities {
   rename: boolean;
   archive: boolean;
   pin: boolean;
+  rewind?: boolean;
   upload_file: boolean;
   upload_image: boolean;
   permission_modes?: string[];
@@ -47,6 +58,7 @@ export interface SessionSummary {
   git_branch?: string;
   last_activity_at: number;
   message_count: number;
+  user_turn_offset?: number;
   pinned?: boolean;
   archived?: boolean;
   status?: 'running' | 'idle' | 'error';
@@ -80,6 +92,7 @@ export interface ChatMessage {
   files?: FileRef[];
   timestamp?: number | string | null;
   streaming?: boolean;
+  rewind_token?: string;
 }
 
 export interface SessionDetail {
@@ -92,8 +105,10 @@ export interface SessionDetail {
   git_branch?: string;
   permission_mode?: string;
   message_count: number;
+  user_turn_offset?: number;
   active_job_id?: string | null;
   status?: 'running' | 'idle' | 'error';
+  external_running?: boolean;
 }
 
 export interface ModelItem {
@@ -170,4 +185,58 @@ export interface PendingAttachment {
   path: string;
   is_image: boolean;
   size: number;
+}
+
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  permission_mode?: string;
+  image?: string;
+  image_name?: string;
+  file?: string;
+  file_name?: string;
+  created_at: number;
+}
+
+export interface LastSentPayload {
+  text: string;
+  image?: string;
+  image_name?: string;
+  file?: string;
+  file_name?: string;
+  permission_mode?: string;
+  sent_at?: number;
+}
+
+export interface SessionQueueState {
+  agent: string;
+  session_id: string;
+  items: QueuedMessage[];
+  paused: boolean;
+  pause_reason: '' | 'manual' | 'error' | 'aborted' | string;
+  last_error: string;
+  last_sent: LastSentPayload | null;
+}
+
+export interface ToastItem {
+  id: number;
+  message: string;
+  actionLabel?: string;
+  onAction?: () => void;
+  durationMs: number;
+}
+
+export interface RewindFileChange {
+  path: string;
+  action: 'modify' | 'delete' | 'restore';
+  additions: number | null;
+  deletions: number | null;
+  binary: boolean;
+}
+
+export interface RewindPreview {
+  has_checkpoint: boolean;
+  cwd?: string;
+  files: RewindFileChange[];
+  reason?: string;
 }

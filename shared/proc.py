@@ -5,15 +5,46 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+
+def popen_extra_kwargs() -> dict[str, Any]:
+    """Return platform-safe Popen kwargs so CLI children never share (or kill) gateway's process group."""
+    if os.name == "nt":
+        return {"creationflags": CREATE_NO_WINDOW}
+    return {"start_new_session": True}
+
+
+def close_proc_pipes(proc: Any) -> None:
+    """Close stdin/stdout/stderr pipes if open, ignoring OSError."""
+    if proc is None:
+        return
+    for name in ("stdin", "stdout", "stderr"):
+        stream = getattr(proc, name, None)
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def sqlite_ro_uri(db_path: Path) -> str:
+    """Build a properly percent-encoded read-only SQLite URI (safe for #, ?, % in paths)."""
+    return f"{db_path.resolve().as_uri()}?mode=ro"
+
+
+def _unique_tmp_path(path: Path) -> Path:
+    return path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
 
 
 def decode_text(raw: bytes) -> str:
@@ -55,9 +86,6 @@ def kill_proc_tree(pid: int) -> bool:
             r = subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(pid)],
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=10,
                 creationflags=CREATE_NO_WINDOW,
             )
@@ -67,7 +95,10 @@ def kill_proc_tree(pid: int) -> bool:
     try:
         try:
             pgid = os.getpgid(pid)
-            os.killpg(pgid, signal.SIGKILL)
+            if pgid != os.getpgrp():
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
         except Exception:
             os.kill(pid, signal.SIGKILL)
         return True
@@ -83,13 +114,18 @@ def pid_alive(pid: int) -> bool:
             r = subprocess.run(
                 ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=8,
                 creationflags=CREATE_NO_WINDOW,
             )
-            return str(pid) in (r.stdout or "")
+            out = decode_text(r.stdout or b"")
+            pat = re.compile(rf"(?<!\d){pid}(?!\d)")
+            for line in out.splitlines():
+                s = line.strip()
+                if not s or s.startswith("INFO:") or s.startswith("信息:"):
+                    continue
+                if pat.search(s):
+                    return True
+            return False
         except Exception:
             return False
     try:
@@ -101,9 +137,16 @@ def pid_alive(pid: int) -> bool:
 
 def atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    tmp = _unique_tmp_path(path)
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def read_json_safe(path: Path, default: Any = None) -> Any:
@@ -150,9 +193,16 @@ def upsert_env_kv(env_path: Path, updates: dict[str, str]) -> None:
         if k not in seen:
             new_lines.append(f"{k}={v}")
 
-    tmp = env_path.with_suffix(".env.tmp")
-    tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-    tmp.replace(env_path)
+    tmp = _unique_tmp_path(env_path)
+    try:
+        tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        tmp.replace(env_path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def tcp_port_open(host: str, port: int, timeout: float = 0.25) -> bool:
@@ -195,6 +245,7 @@ def detect_tailscale_status(timeout: float = 3.5) -> dict[str, Any]:
         "logged_in": False,
         "backend_state": "",
         "host": "",
+        "login_name": "",
     }
     if not ts_bin:
         return info
@@ -213,9 +264,14 @@ def detect_tailscale_status(timeout: float = 3.5) -> dict[str, Any]:
             return info
         data = json.loads(r.stdout)
         backend_state = str(data.get("BackendState") or "")
-        dns = ((data.get("Self") or {}).get("DNSName") or "").strip().rstrip(".")
+        self_obj = data.get("Self") if isinstance(data.get("Self"), dict) else {}
+        dns = str(self_obj.get("DNSName") or "").strip().rstrip(".")
+        uid = str(self_obj.get("UserID") or "")
+        users_map = data.get("User") if isinstance(data.get("User"), dict) else {}
+        user_obj = users_map.get(uid) if (uid and isinstance(users_map.get(uid), dict)) else {}
         info["backend_state"] = backend_state
         info["host"] = dns
+        info["login_name"] = str(user_obj.get("LoginName") or "").strip()
         info["logged_in"] = (backend_state == "Running") and bool(dns)
         return info
     except Exception:
@@ -247,3 +303,42 @@ def parse_extra_roots(raw: str) -> list[Path]:
         except OSError:
             continue
     return out
+
+
+def prune_dict_fifo(cache: dict[Any, Any], max_size: int = 100) -> None:
+    """Evict oldest entries (insertion order) when a bounded cache exceeds max_size."""
+    while len(cache) > max_size:
+        try:
+            cache.pop(next(iter(cache)))
+        except StopIteration:
+            break
+
+
+def prune_jobs_dict(
+    jobs: dict[str, dict[str, Any]],
+    max_age: float = 3600.0,
+    max_size: int = 100,
+) -> None:
+    """Evict completed/errored jobs older than max_age or beyond max_size (caller holds lock)."""
+    now = time.time()
+    active_states = ("running", "queued")
+    stale = [
+        jid
+        for jid, j in jobs.items()
+        if j.get("status") not in active_states
+        and now - float(
+            j.get("ended_at")
+            or j.get("finished_at")
+            or j.get("started_at")
+            or j.get("created_at")
+            or 0.0
+        ) > max_age
+    ]
+    for jid in stale:
+        jobs.pop(jid, None)
+    if len(jobs) > max_size:
+        for jid in list(jobs.keys()):
+            if len(jobs) <= max_size:
+                break
+            if jobs[jid].get("status") not in active_states:
+                jobs.pop(jid, None)

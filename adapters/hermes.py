@@ -17,11 +17,20 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from .base import BaseAdapter
+from .base import BaseAdapter, sqlite_sig, stat_sig
 from shared.events import EVENT_BUS
 from shared.files import register_allowed_files
 from shared.paths import build_file_entry, extract_files_from_value, extract_paths_from_text
-from shared.proc import kill_proc_tree, parse_env_file
+from shared.proc import (
+    close_proc_pipes,
+    kill_proc_tree,
+    parse_env_file,
+    popen_extra_kwargs,
+    prune_dict_fifo,
+    prune_jobs_dict,
+    sqlite_ro_uri,
+)
+from shared.rewind import backup_json
 
 ARC2_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_ENV = ARC2_ROOT / ".env"
@@ -32,8 +41,13 @@ _JOBS: dict[str, dict[str, Any]] = {}
 _SESSION_JOB: dict[str, str] = {}
 _SESSION_QUEUE: dict[str, list[str]] = {}
 _CLAIMED_SIDS: set[str] = set()
+_LIVE_BUFFERS: dict[str, dict[str, Any]] = {}
+_SESSION_EFFORT: dict[str, str] = {}
 _PREFS_LOCK = threading.Lock()
-_PREFS_CACHE: dict[str, Any] = {"t": 0.0, "data": None}
+_PREFS_CACHE: dict[str, Any] = {"t": 0.0, "fp": None, "data": None}
+_PREFS_REFRESHING = False
+_FP_LOCK = threading.Lock()
+_SESSION_FP_CACHE: dict[str, tuple[Any, Any]] = {}
 
 
 def _cfg(key: str, default: str = "") -> str:
@@ -41,6 +55,10 @@ def _cfg(key: str, default: str = "") -> str:
     if v:
         return v
     return os.environ.get(key) or default
+
+
+def _default_effort() -> str:
+    return str(_read_desktop_prefs().get("effort") or "max")
 
 
 def _hermes_home() -> Path:
@@ -270,54 +288,110 @@ def _hermes_desktop_leveldb_dir() -> Path | None:
     return Path(xdg_cfg) / "Hermes" / "Local Storage" / "leveldb"
 
 
+def _leveldb_fingerprint(ls_dir: Path) -> tuple[tuple[str, int, int], ...]:
+    items: list[tuple[str, int, int]] = []
+    try:
+        for f in sorted(ls_dir.iterdir()):
+            if f.suffix in (".ldb", ".log"):
+                try:
+                    st = f.stat()
+                    items.append((f.name, st.st_mtime_ns, st.st_size))
+                except OSError:
+                    continue
+    except OSError:
+        return ()
+    return tuple(items)
+
+
+def _parse_desktop_prefs(ls_dir: Path) -> dict[str, Any]:
+    out: dict[str, Any] = {"visible": [], "effort": "", "favorites": [], "ok": False}
+    entries: dict[bytes, tuple[int, bytes]] = {}
+    try:
+        for f in sorted(ls_dir.iterdir()):
+            try:
+                part = _ldb_entries(f) if f.suffix == ".ldb" else (_ldb_log_entries(f) if f.suffix == ".log" else {})
+                for k, sv in part.items():
+                    if k not in entries or sv[0] >= entries[k][0]:
+                        entries[k] = sv
+            except Exception:
+                continue
+    except OSError:
+        return out
+    want = {
+        b"hermes.desktop.visible-models": "visible",
+        b"hermes.desktop.composer.reasoning-effort": "effort",
+        b"hermes.desktop.favorite-models": "favorites",
+    }
+    chosen: dict[str, tuple[int, bytes]] = {}
+    for key, (seq, val) in entries.items():
+        name = next((v for k, v in want.items() if key.endswith(k)), None)
+        if name and (name not in chosen or seq >= chosen[name][0]):
+            chosen[name] = (seq, val)
+    for name, (_, val) in chosen.items():
+        text = val.decode("utf-8", "replace").lstrip("\x01")
+        try:
+            if name == "effort":
+                out[name] = text.strip().lower()
+            else:
+                arr = json.loads(text)
+                if isinstance(arr, list):
+                    out[name] = [x for x in arr if isinstance(x, str)]
+            out["ok"] = True
+        except Exception:
+            continue
+    return out
+
+
+def _refresh_desktop_prefs_worker(ls_dir: Path) -> None:
+    global _PREFS_REFRESHING
+    try:
+        fp = _leveldb_fingerprint(ls_dir)
+        data = _parse_desktop_prefs(ls_dir)
+        with _PREFS_LOCK:
+            _PREFS_CACHE["data"] = data
+            _PREFS_CACHE["fp"] = fp
+            _PREFS_CACHE["t"] = time.time()
+    finally:
+        with _PREFS_LOCK:
+            _PREFS_REFRESHING = False
+
+
+def _start_desktop_prefs_refresh(ls_dir: Path) -> None:
+    global _PREFS_REFRESHING
+    with _PREFS_LOCK:
+        if _PREFS_REFRESHING:
+            return
+        _PREFS_REFRESHING = True
+    threading.Thread(
+        target=_refresh_desktop_prefs_worker,
+        args=(ls_dir,),
+        daemon=True,
+        name="hermes-prefs-refresh",
+    ).start()
+
+
 def _read_desktop_prefs(ttl: float = 60.0) -> dict[str, Any]:
     out: dict[str, Any] = {"visible": [], "effort": "", "favorites": [], "ok": False}
     ls_dir = _hermes_desktop_leveldb_dir()
     if ls_dir is None or not ls_dir.is_dir():
         return out
     now = time.time()
-    if _PREFS_CACHE["data"] is not None and now - _PREFS_CACHE["t"] < ttl:
-        return _PREFS_CACHE["data"]
     with _PREFS_LOCK:
-        if _PREFS_CACHE["data"] is not None and time.time() - _PREFS_CACHE["t"] < ttl:
-            return _PREFS_CACHE["data"]
-        entries: dict[bytes, tuple[int, bytes]] = {}
-        try:
-            for f in sorted(ls_dir.iterdir()):
-                try:
-                    part = _ldb_entries(f) if f.suffix == ".ldb" else (_ldb_log_entries(f) if f.suffix == ".log" else {})
-                    for k, sv in part.items():
-                        if k not in entries or sv[0] >= entries[k][0]:
-                            entries[k] = sv
-                except Exception:
-                    continue
-        except OSError:
-            return out
-        want = {
-            b"hermes.desktop.visible-models": "visible",
-            b"hermes.desktop.composer.reasoning-effort": "effort",
-            b"hermes.desktop.favorite-models": "favorites",
-        }
-        chosen: dict[str, tuple[int, bytes]] = {}
-        for key, (seq, val) in entries.items():
-            name = next((v for k, v in want.items() if key.endswith(k)), None)
-            if name and (name not in chosen or seq >= chosen[name][0]):
-                chosen[name] = (seq, val)
-        for name, (_, val) in chosen.items():
-            text = val.decode("utf-8", "replace").lstrip("\x01")
-            try:
-                if name == "effort":
-                    out[name] = text.strip().lower()
-                else:
-                    arr = json.loads(text)
-                    if isinstance(arr, list):
-                        out[name] = [x for x in arr if isinstance(x, str)]
-                out["ok"] = True
-            except Exception:
-                continue
-        _PREFS_CACHE["data"] = out
-        _PREFS_CACHE["t"] = time.time()
-        return out
+        cached = _PREFS_CACHE.get("data")
+        cached_t = float(_PREFS_CACHE.get("t") or 0.0)
+        cached_fp = _PREFS_CACHE.get("fp")
+    if cached is not None:
+        if now - cached_t < ttl:
+            return cached
+        cur_fp = _leveldb_fingerprint(ls_dir)
+        if cur_fp == cached_fp:
+            with _PREFS_LOCK:
+                _PREFS_CACHE["t"] = time.time()
+            return cached
+        _start_desktop_prefs_refresh(ls_dir)
+        return cached
+    _start_desktop_prefs_refresh(ls_dir)
+    return out
 
 
 class HermesAdapter(BaseAdapter):
@@ -340,6 +414,7 @@ class HermesAdapter(BaseAdapter):
             "rename": True,
             "archive": False,
             "pin": False,
+            "rewind": True,
             "upload_file": True,
             "upload_image": True,
             "filters": [
@@ -351,8 +426,23 @@ class HermesAdapter(BaseAdapter):
         }
 
     def health_info(self) -> dict[str, Any]:
-        db_p = _hermes_home() / "state.db"
-        return {"ok": db_p.is_file(), "db": db_p.is_file(), "bin": _hermes_bin().is_file()}
+        db_ok = (_hermes_home() / "state.db").is_file()
+        bin_ok = _hermes_bin().is_file()
+        if not bin_ok:
+            return {
+                "ok": False,
+                "db": db_ok,
+                "bin": False,
+                "error": "未检测到 Hermes CLI（请安装 Hermes Agent 或在 .env 中设置 HERMES_BIN）",
+            }
+        if not db_ok:
+            return {
+                "ok": False,
+                "db": False,
+                "bin": True,
+                "error": "未检测到 Hermes state.db（请至少初始化一次会话或检查 HERMES_HOME）",
+            }
+        return {"ok": True, "db": True, "bin": True}
 
     def extra_file_roots(self) -> list[Path]:
         roots: list[Path] = [_hermes_home() / "media", _hermes_home() / "workspace"]
@@ -376,6 +466,12 @@ class HermesAdapter(BaseAdapter):
     def _db(self) -> sqlite3.Connection:
         db_p = _hermes_home() / "state.db"
         conn = sqlite3.connect(str(db_p), timeout=10, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _db_ro(self) -> sqlite3.Connection:
+        db_p = _hermes_home() / "state.db"
+        conn = sqlite3.connect(sqlite_ro_uri(db_p), uri=True, timeout=10, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -406,23 +502,25 @@ class HermesAdapter(BaseAdapter):
             except Exception:
                 tcs = None
 
+        role = row["role"]
         content = row["content"] or ""
-        if content:
+        if content and role != "tool":
             for p in extract_paths_from_text(content):
                 if p not in tool_file_paths:
                     tool_file_paths.append(p)
 
         files: list[dict[str, Any]] = []
-        seen_fp: set[str] = set()
-        for p in tool_file_paths:
-            entry = build_file_entry(p)
-            if entry and entry["path"] not in seen_fp:
-                seen_fp.add(entry["path"])
-                files.append(entry)
-        if files:
-            register_allowed_files([f["path"] for f in files])
+        if role != "tool" and tool_file_paths:
+            seen_fp: set[str] = set()
+            for p in tool_file_paths:
+                entry = build_file_entry(p)
+                if entry and entry["path"] not in seen_fp:
+                    seen_fp.add(entry["path"])
+                    files.append(entry)
+            if files:
+                register_allowed_files([f["path"] for f in files])
 
-        return {
+        out = {
             "id": row["id"],
             "role": row["role"],
             "content": content,
@@ -433,6 +531,9 @@ class HermesAdapter(BaseAdapter):
             "timestamp": row["timestamp"],
             "display_kind": row["display_kind"] if "display_kind" in row.keys() else None,
         }
+        if role == "user":
+            out["rewind_token"] = f"msg:{row['id']}"
+        return out
 
     def list_sessions(self, query: str = "", filter_key: str = "") -> tuple[int, dict[str, Any]]:
         db_p = _hermes_home() / "state.db"
@@ -475,10 +576,12 @@ class HermesAdapter(BaseAdapter):
             ORDER BY COALESCE(s.pinned, 0) DESC, last_activity_at DESC
             LIMIT ?
         """
-        with closing(self._db()) as conn:
+        with closing(self._db_ro()) as conn:
             rows = conn.execute(sql, (*params, limit)).fetchall()
         with _JOBS_LOCK:
             active_jobs = dict(_SESSION_JOB)
+            effort_snap = dict(_SESSION_EFFORT)
+        default_eff = _default_effort()
         sessions = []
         for r in rows:
             fu = (r["first_user"] or "").strip()
@@ -489,7 +592,7 @@ class HermesAdapter(BaseAdapter):
                 "title": r["title"] or fu_line or r["id"][:12],
                 "source": r["source"] or "local",
                 "model": r["model"] or "",
-                "effort": "max",
+                "effort": effort_snap.get(r["id"]) or default_eff,
                 "cwd": r["cwd"] or str(_hermes_home()),
                 "pinned": bool(r["pinned"]),
                 "archived": bool(r["archived"]),
@@ -500,39 +603,194 @@ class HermesAdapter(BaseAdapter):
             })
         return 200, {"sessions": sessions}
 
+    def get_session_cwd(self, sid: str) -> str:
+        db_p = _hermes_home() / "state.db"
+        if not db_p.is_file():
+            return ""
+        try:
+            with closing(self._db_ro()) as conn:
+                try:
+                    row = conn.execute("SELECT cwd FROM sessions WHERE id=?", (sid,)).fetchone()
+                except sqlite3.OperationalError:
+                    row = conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone()
+                    return str(_hermes_home()) if row else ""
+            if not row:
+                return ""
+            return str(row["cwd"] or "") or str(_hermes_home())
+        except Exception:
+            return ""
+
     def get_session(self, sid: str) -> tuple[int, dict[str, Any]]:
         db_p = _hermes_home() / "state.db"
         if not db_p.is_file():
             return 404, {"error": "Hermes 数据库未就绪"}
-        with closing(self._db()) as conn:
+        mrows: list[sqlite3.Row] = []
+        total_user_turns = 0
+        with closing(self._db_ro()) as conn:
             srow = conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
-            if not srow:
-                return 404, {"error": "会话不存在"}
-            mrows = conn.execute(
-                "SELECT id, role, content, reasoning, tool_name, tool_calls, timestamp, display_kind "
-                "FROM messages WHERE session_id=? ORDER BY id DESC LIMIT 400",
-                (sid,),
-            ).fetchall()
-        mrows.reverse()
-        msgs = [self._row_to_msg(r) for r in mrows]
+            if srow:
+                mrows = conn.execute(
+                    "SELECT id, role, content, reasoning, tool_name, tool_calls, timestamp, display_kind "
+                    "FROM messages WHERE session_id=? ORDER BY id DESC LIMIT 400",
+                    (sid,),
+                ).fetchall()
+                urow = conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE session_id=? AND role='user'",
+                    (sid,),
+                ).fetchone()
+                total_user_turns = int(urow[0] or 0) if urow else 0
         with _JOBS_LOCK:
             active_jid = _SESSION_JOB.get(sid)
-        keys = set(srow.keys())
+            sess_eff = _SESSION_EFFORT.get(sid)
+        live = _LIVE_BUFFERS.get(sid)
+        if not srow and not live and not active_jid:
+            return 404, {"error": "会话不存在"}
+        mrows.reverse()
+        msgs = [self._row_to_msg(r) for r in mrows]
+        first_user_line = ""
+        for m in msgs:
+            if m.get("role") == "user":
+                ftxt = str(m.get("content") or "").strip()
+                if ftxt:
+                    first_user_line = ftxt.splitlines()[0][:45]
+                    break
+        if not first_user_line and live:
+            ftxt = str(live.get("pending_user") or "").strip()
+            if ftxt:
+                first_user_line = ftxt.splitlines()[0][:45]
+        if live:
+            pending_u = str(live.get("pending_user") or "").strip()
+            base_uc = int(live.get("base_user_count") or 0)
+            if pending_u:
+                cur_uc = sum(1 for m in msgs if m.get("role") == "user")
+                if cur_uc <= base_uc:
+                    msgs.append({
+                        "id": f"pending-{len(msgs) + 1}",
+                        "role": "user",
+                        "content": pending_u,
+                        "reasoning": None,
+                        "tool_name": None,
+                        "tool_calls": None,
+                        "files": [],
+                        "timestamp": time.time(),
+                        "display_kind": None,
+                    })
+            live_content = str(live.get("content") or "").strip()
+            live_reason = str(live.get("reasoning") or "").strip()
+            if live_content or live_reason:
+                already_persisted = False
+                for m in reversed(msgs):
+                    if m.get("role") == "user":
+                        break
+                    if m.get("role") == "assistant":
+                        mc = str(m.get("content") or "").strip()
+                        mr = str(m.get("reasoning") or "").strip()
+                        if (not live_content or live_content in mc or mc in live_content) and (
+                            not live_reason or live_reason in mr or mr in live_reason
+                        ):
+                            already_persisted = True
+                        break
+                if not already_persisted:
+                    msgs.append({
+                        "id": f"streaming-{len(msgs) + 1}",
+                        "role": "assistant",
+                        "content": live_content,
+                        "reasoning": live_reason or None,
+                        "tool_name": None,
+                        "tool_calls": None,
+                        "files": [],
+                        "timestamp": time.time(),
+                        "display_kind": None,
+                        "streaming": True,
+                    })
+        keys = set(srow.keys()) if srow else set()
+        eff_val = sess_eff or _default_effort()
+        visible_users = sum(1 for m in msgs if m.get("role") == "user")
+        user_turn_offset = max(0, total_user_turns - visible_users)
         return 200, {
             "session": {
-                "id": srow["id"],
-                "title": srow["title"] or srow["id"][:16],
-                "source": srow["source"] or "local",
-                "model": srow["model"] or "",
-                "effort": "max",
-                "cwd": (srow["cwd"] if "cwd" in keys else None) or str(_hermes_home()),
-                "pinned": bool(srow["pinned"]) if "pinned" in keys else False,
+                "id": srow["id"] if srow else sid,
+                "title": (srow["title"] if srow else "") or first_user_line or sid[:16],
+                "source": (srow["source"] if srow else "gui") or "local",
+                "model": (srow["model"] if srow else "") or "",
+                "effort": eff_val,
+                "cwd": (srow["cwd"] if (srow and "cwd" in keys) else None) or str(_hermes_home()),
+                "pinned": bool(srow["pinned"]) if (srow and "pinned" in keys) else False,
                 "message_count": len(msgs),
+                "user_turn_offset": user_turn_offset,
                 "active_job_id": active_jid,
                 "status": "running" if active_jid else "idle",
             },
             "messages": msgs,
         }
+
+    def count_user_turns(self, sid: str) -> int | None:
+        db_p = _hermes_home() / "state.db"
+        if not db_p.is_file():
+            return None
+        try:
+            with closing(self._db_ro()) as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE session_id=? AND role='user'",
+                    (sid,),
+                ).fetchone()
+            return int(row[0] or 0) if row else 0
+        except Exception:
+            return None
+
+    def rewind_session(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with _JOBS_LOCK:
+            if sid in _SESSION_JOB:
+                return 409, {"error": "当前会话正在运行，请先停止后再撤回"}
+        token = str(body.get("rewind_token") or "").strip()
+        m = re.fullmatch(r"msg:(\d+)", token)
+        if not m:
+            return 400, {"error": "无效的撤回定位信息"}
+        msg_id = int(m.group(1))
+        db_p = _hermes_home() / "state.db"
+        if not db_p.is_file():
+            return 404, {"error": "Hermes 数据库未就绪"}
+        with closing(self._db()) as conn:
+            conn.isolation_level = None
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                target = conn.execute(
+                    "SELECT id, role, content FROM messages WHERE session_id=? AND id=?",
+                    (sid, msg_id),
+                ).fetchone()
+                if not target:
+                    conn.execute("ROLLBACK")
+                    return 404, {"error": "未找到对应的用户消息"}
+                if str(target["role"] or "") != "user":
+                    conn.execute("ROLLBACK")
+                    return 400, {"error": "目标位置不是用户消息"}
+                rows = conn.execute(
+                    "SELECT * FROM messages WHERE session_id=? AND id >= ? ORDER BY id ASC",
+                    (sid, msg_id),
+                ).fetchall()
+                if backup_json("hermes", sid, [dict(r) for r in rows]) is None:
+                    conn.execute("ROLLBACK")
+                    return 500, {"error": "撤回前备份消息失败，已中止撤回操作"}
+                conn.execute("DELETE FROM messages WHERE session_id=? AND id >= ?", (sid, msg_id))
+                try:
+                    rem = conn.execute("SELECT COUNT(*) FROM messages WHERE session_id=?", (sid,)).fetchone()[0]
+                    last_ts = conn.execute("SELECT MAX(timestamp) FROM messages WHERE session_id=?", (sid,)).fetchone()[0]
+                    conn.execute(
+                        "UPDATE sessions SET message_count=?, last_activity_at=COALESCE(?, last_activity_at) WHERE id=?",
+                        (rem, last_ts, sid),
+                    )
+                except sqlite3.OperationalError:
+                    pass
+                conn.execute("COMMIT")
+            except Exception as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                return 500, {"error": f"撤回失败：{exc}"}
+        with _FP_LOCK:
+            _SESSION_FP_CACHE.pop(sid, None)
+        return 200, {"ok": True, "text": str(target["content"] or ""), "removed_messages": len(rows)}
 
     def get_job(self, jid: str) -> tuple[int, dict[str, Any]]:
         with _JOBS_LOCK:
@@ -552,15 +810,16 @@ class HermesAdapter(BaseAdapter):
         cutoff = started_at - 10
         snippet = (text or "").strip()[:30]
         try:
-            with closing(self._db()) as conn:
+            with closing(self._db_ro()) as conn:
                 rows = conn.execute(
                     "SELECT id, started_at FROM sessions WHERE started_at >= ? ORDER BY started_at DESC LIMIT 20",
                     (cutoff,),
                 ).fetchall()
                 for r in rows:
                     sid = r["id"]
-                    if sid in before_ids or sid in _CLAIMED_SIDS:
-                        continue
+                    with _JOBS_LOCK:
+                        if sid in before_ids or sid in _CLAIMED_SIDS:
+                            continue
                     if snippet:
                         hit = conn.execute(
                             "SELECT 1 FROM messages WHERE session_id=? AND role='user' AND content LIKE ? LIMIT 1",
@@ -568,7 +827,10 @@ class HermesAdapter(BaseAdapter):
                         ).fetchone()
                         if not hit:
                             continue
-                    _CLAIMED_SIDS.add(sid)
+                    with _JOBS_LOCK:
+                        if len(_CLAIMED_SIDS) > 200:
+                            _CLAIMED_SIDS.clear()
+                        _CLAIMED_SIDS.add(sid)
                     return sid
         except Exception:
             pass
@@ -597,7 +859,7 @@ class HermesAdapter(BaseAdapter):
         else:
             query_text = body_txt or "你好"
 
-        cmd = [str(_hermes_bin()), "chat", "-q", query_text]
+        cmd = [str(_hermes_bin()), "chat", "-q", query_text, "--format", "stream-json"]
         if image and os.path.isfile(image):
             cmd += ["--image", str(image)]
         if session_id:
@@ -615,6 +877,32 @@ class HermesAdapter(BaseAdapter):
         timeout_sec = int(_cfg("ARC2_JOB_TIMEOUT", "900") or "900")
 
         proc = None
+        init_db_cnt = 0
+        base_user_count = 0
+        if session_id:
+            try:
+                with closing(self._db()) as conn:
+                    r = conn.execute(
+                        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN role='user' THEN 1 ELSE 0 END), 0) FROM messages WHERE session_id=?",
+                        (session_id,),
+                    ).fetchone()
+                    if r:
+                        init_db_cnt = int(r[0] or 0)
+                        base_user_count = int(r[1] or 0)
+            except Exception:
+                pass
+        cur_sid = session_id or ""
+        if cur_sid:
+            if effort:
+                with _JOBS_LOCK:
+                    _SESSION_EFFORT[cur_sid] = effort.strip().lower()
+                    prune_dict_fifo(_SESSION_EFFORT, max_size=200)
+            _LIVE_BUFFERS[cur_sid] = {
+                "content": "",
+                "reasoning": "",
+                "pending_user": body_txt,
+                "base_user_count": base_user_count,
+            }
         if session_id:
             EVENT_BUS.publish("global", "session_status", {
                 "agent": "hermes", "session_id": session_id, "job_id": job_id, "status": "running",
@@ -622,6 +910,44 @@ class HermesAdapter(BaseAdapter):
             EVENT_BUS.publish(f"session:hermes:{session_id}", "status", {
                 "status": "running", "job_id": job_id, "session_id": session_id,
             })
+
+        def _bind_sid(new_sid: str) -> None:
+            nonlocal cur_sid
+            new_sid = (new_sid or "").strip()
+            if not new_sid or cur_sid == new_sid:
+                return
+            old_sid = cur_sid
+            with _JOBS_LOCK:
+                if discover_new:
+                    if len(_CLAIMED_SIDS) > 200:
+                        _CLAIMED_SIDS.clear()
+                    _CLAIMED_SIDS.add(new_sid)
+                if effort:
+                    _SESSION_EFFORT[new_sid] = effort.strip().lower()
+                    prune_dict_fifo(_SESSION_EFFORT, max_size=200)
+                if job_id in _JOBS:
+                    _JOBS[job_id]["session_id"] = new_sid
+                if old_sid and _SESSION_JOB.get(old_sid) == job_id:
+                    _SESSION_JOB.pop(old_sid, None)
+                _SESSION_JOB.setdefault(new_sid, job_id)
+            if old_sid:
+                _LIVE_BUFFERS.pop(old_sid, None)
+            cur_sid = new_sid
+            _LIVE_BUFFERS.setdefault(new_sid, {
+                "content": "",
+                "reasoning": "",
+                "pending_user": body_txt,
+                "base_user_count": 0,
+            })
+            EVENT_BUS.publish("global", "session_status", {
+                "agent": "hermes", "session_id": new_sid, "job_id": job_id, "status": "running",
+            })
+            EVENT_BUS.publish(f"session:hermes:{new_sid}", "status", {
+                "status": "running", "job_id": job_id, "session_id": new_sid,
+            })
+
+        timer = None
+        timed_out = False
         try:
             with _JOBS_LOCK:
                 if (_JOBS.get(job_id) or {}).get("aborted"):
@@ -629,52 +955,141 @@ class HermesAdapter(BaseAdapter):
                     return
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                env=env, cwd=str(hhome), creationflags=0x08000000 if os.name == "nt" else 0,
+                env=env, cwd=str(hhome), **popen_extra_kwargs(),
                 text=True, encoding="utf-8", errors="replace",
             )
             with _JOBS_LOCK:
                 if job_id in _JOBS:
                     _JOBS[job_id]["proc"] = proc
+                    _JOBS[job_id]["pid"] = proc.pid
+                    early_abort = bool(_JOBS[job_id].get("aborted"))
+                else:
+                    early_abort = False
+            if early_abort:
+                kill_proc_tree(proc.pid)
+                proc.wait()
+                with _JOBS_LOCK:
+                    if job_id in _JOBS:
+                        _JOBS[job_id]["status"] = "done"
+                        _JOBS[job_id]["proc"] = None
+                return
+
+            def _on_timeout() -> None:
+                nonlocal timed_out
+                timed_out = True
+                if proc is not None:
+                    kill_proc_tree(proc.pid)
+
+            timer = threading.Timer(timeout_sec, _on_timeout)
+            timer.daemon = True
+            timer.start()
+
+            err_lines: list[str] = []
+
+            def _drain_err() -> None:
+                if proc and proc.stderr:
+                    for line in proc.stderr:
+                        s = line.strip()
+                        if s:
+                            err_lines.append(s)
+                        m = re.search(r"Session:\s*(\S+)", s)
+                        if m:
+                            _bind_sid(m.group(1))
+
+            threading.Thread(target=_drain_err, daemon=True).start()
 
             def _watch() -> None:
-                last_cnt = -1
+                last_cnt = init_db_cnt
                 while proc.poll() is None:
                     with _JOBS_LOCK:
                         cur = _JOBS.get(job_id)
                         if not cur or cur.get("aborted"):
                             break
-                        cur_sid = cur.get("session_id")
-                    if discover_new and not cur_sid and time.time() - t0 > 0.6:
+                        watch_sid = cur.get("session_id") or cur_sid
+                    if discover_new and not watch_sid and time.time() - t0 > 0.6:
                         sid = self._discover_new_session_id(before_ids, t0, query_text)
                         if sid:
-                            with _JOBS_LOCK:
-                                if job_id in _JOBS:
-                                    _JOBS[job_id]["session_id"] = sid
-                                _SESSION_JOB.setdefault(sid, job_id)
-                            cur_sid = sid
-                            EVENT_BUS.publish("global", "session_status", {
-                                "agent": "hermes", "session_id": sid, "job_id": job_id, "status": "running",
-                            })
-                            EVENT_BUS.publish(f"session:hermes:{sid}", "status", {
-                                "status": "running", "job_id": job_id, "session_id": sid,
-                            })
-                    if cur_sid:
+                            _bind_sid(sid)
+                            watch_sid = sid
+                    if watch_sid:
                         try:
                             with closing(self._db()) as conn:
-                                row = conn.execute("SELECT COUNT(*) FROM messages WHERE session_id=?", (cur_sid,)).fetchone()
+                                row = conn.execute("SELECT COUNT(*) FROM messages WHERE session_id=?", (watch_sid,)).fetchone()
                                 cnt = int(row[0]) if row else 0
                             if cnt != last_cnt:
                                 last_cnt = cnt
-                                EVENT_BUS.publish(f"session:hermes:{cur_sid}", "session_updated", {"session_id": cur_sid})
+                                EVENT_BUS.publish(f"session:hermes:{watch_sid}", "session_updated", {"session_id": watch_sid})
                         except Exception:
                             pass
                     time.sleep(0.8)
 
             threading.Thread(target=_watch, daemon=True).start()
-            try:
-                out, err = proc.communicate(timeout=timeout_sec)
-            except subprocess.TimeoutExpired:
+
+            stream_err = ""
+            out_lines: list[str] = []
+            if proc.stdout:
+                for raw_l in proc.stdout:
+                    with _JOBS_LOCK:
+                        if (_JOBS.get(job_id) or {}).get("aborted"):
+                            break
+                    s = raw_l.strip()
+                    if not s:
+                        continue
+                    out_lines.append(s)
+                    if not s.startswith("{"):
+                        m = re.match(r"^session_id:\s*(\S+)", s)
+                        if m:
+                            _bind_sid(m.group(1))
+                        continue
+                    try:
+                        ev = json.loads(s)
+                    except Exception:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    if ev.get("session_id"):
+                        _bind_sid(str(ev["session_id"]))
+                    etype = str(ev.get("type") or "").lower()
+                    if etype in ("text_delta", "delta", "assistant_delta", "text"):
+                        chunk = str(ev.get("delta") or ev.get("text") or "")
+                        if cur_sid and chunk:
+                            buf = _LIVE_BUFFERS.setdefault(cur_sid, {"content": "", "reasoning": "", "pending_user": "", "base_user_count": 0})
+                            if etype == "text":
+                                if not buf["content"]:
+                                    buf["content"] = chunk
+                                elif chunk not in buf["content"]:
+                                    sep = "" if buf["content"].endswith("\n") else "\n\n"
+                                    buf["content"] += sep + chunk
+                            else:
+                                buf["content"] += chunk
+                            EVENT_BUS.publish(f"session:hermes:{cur_sid}", "text_delta", {
+                                "delta": chunk, "content": buf["content"],
+                            })
+                    elif etype in ("thinking", "reasoning", "thinking_delta", "reasoning_delta"):
+                        rchunk = str(ev.get("delta") or ev.get("thinking") or ev.get("reasoning") or ev.get("text") or "")
+                        if cur_sid and rchunk:
+                            buf = _LIVE_BUFFERS.setdefault(cur_sid, {"content": "", "reasoning": "", "pending_user": "", "base_user_count": 0})
+                            buf["reasoning"] += rchunk
+                            EVENT_BUS.publish(f"session:hermes:{cur_sid}", "reasoning_delta", {
+                                "delta": rchunk, "reasoning": buf["reasoning"],
+                            })
+                    elif etype in ("tool_call", "tool_use", "tool_start", "tool_result"):
+                        if cur_sid:
+                            EVENT_BUS.publish(f"session:hermes:{cur_sid}", "tool_event", {
+                                "name": str(ev.get("name") or ev.get("tool") or "tool"),
+                                "status": "done" if etype == "tool_result" else "running",
+                            })
+                    elif etype == "error" or (etype == "result" and ev.get("exit_code") not in (None, 0)):
+                        stream_err = str(ev.get("error") or ev.get("message") or ev.get("text") or "").strip()
+
+            with _JOBS_LOCK:
+                aborted_now = bool((_JOBS.get(job_id) or {}).get("aborted"))
+            if aborted_now and proc.poll() is None:
                 kill_proc_tree(proc.pid)
+            rc = proc.wait()
+            if timer:
+                timer.cancel()
+            if timed_out:
                 with _JOBS_LOCK:
                     if job_id in _JOBS:
                         _JOBS[job_id]["status"] = "error"
@@ -689,32 +1104,40 @@ class HermesAdapter(BaseAdapter):
                         _JOBS[job_id]["status"] = "done"
                 return
 
-            combined = ((err or "") + "\n" + (out or "")).strip()
-            has_err = any(l.startswith("Error:") or l.startswith("hermes: error:") for l in combined.splitlines())
-            if proc.returncode != 0 or has_err:
+            combined = "\n".join(x for x in (err_lines + out_lines) if x).strip()
+            has_err = bool(stream_err) or any(
+                l.startswith("Error:") or l.startswith("hermes: error:") for l in (err_lines + out_lines)
+            )
+            if rc != 0 or has_err:
                 with _JOBS_LOCK:
                     if job_id in _JOBS:
                         _JOBS[job_id]["status"] = "error"
-                        _JOBS[job_id]["error"] = combined[-1500:] or "hermes 退出码非 0"
+                        _JOBS[job_id]["error"] = stream_err or combined[-1500:] or "hermes 退出码非 0"
             else:
-                final_sid = session_id
-                if discover_new:
-                    with _JOBS_LOCK:
-                        final_sid = (_JOBS.get(job_id) or {}).get("session_id")
-                    if not final_sid:
-                        final_sid = self._discover_new_session_id(before_ids, t0, query_text)
+                final_sid = cur_sid or session_id
+                if discover_new and not final_sid:
+                    final_sid = self._discover_new_session_id(before_ids, t0, query_text)
                 with _JOBS_LOCK:
                     if job_id in _JOBS:
                         _JOBS[job_id]["status"] = "done"
                         if final_sid:
                             _JOBS[job_id]["session_id"] = final_sid
                             _SESSION_JOB.setdefault(final_sid, job_id)
+                        else:
+                            _JOBS[job_id]["status"] = "done"
         except Exception as exc:
             with _JOBS_LOCK:
                 if job_id in _JOBS:
                     _JOBS[job_id]["status"] = "error"
                     _JOBS[job_id]["error"] = f"执行失败：{exc}"
         finally:
+            if timer:
+                timer.cancel()
+            close_proc_pipes(proc)
+            if cur_sid:
+                _LIVE_BUFFERS.pop(cur_sid, None)
+            if session_id and session_id != cur_sid:
+                _LIVE_BUFFERS.pop(session_id, None)
             to_start: list[dict[str, Any]] = []
             final_key = session_id
             final_st = "done"
@@ -776,6 +1199,7 @@ class HermesAdapter(BaseAdapter):
             "effort": effort, "image": image, "file": file_path,
         }
         with _JOBS_LOCK:
+            prune_jobs_dict(_JOBS)
             running = sum(1 for j in _JOBS.values() if j["status"] == "running")
             busy = bool(session_id and session_id in _SESSION_JOB)
             jid = secrets.token_hex(8)
@@ -820,7 +1244,7 @@ class HermesAdapter(BaseAdapter):
         file_path = str(body.get("file") or "").strip() or None
         if not text and not image and not file_path:
             return 400, {"error": "消息、图片或文件不能全部为空"}
-        with closing(self._db()) as conn:
+        with closing(self._db_ro()) as conn:
             exists = conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone()
         if not exists:
             return 404, {"error": "会话不存在"}
@@ -829,9 +1253,11 @@ class HermesAdapter(BaseAdapter):
     def abort_session(self, sid: str) -> tuple[int, dict[str, Any]]:
         proc = None
         killed = False
+        found = False
         with _JOBS_LOCK:
             jid = _SESSION_JOB.get(sid)
             if jid and jid in _JOBS:
+                found = True
                 _JOBS[jid]["aborted"] = True
                 proc = _JOBS[jid].get("proc")
             for qjid in _SESSION_QUEUE.pop(sid, None) or []:
@@ -842,14 +1268,37 @@ class HermesAdapter(BaseAdapter):
         if proc is not None and proc.poll() is None:
             kill_proc_tree(proc.pid)
             killed = True
-        return 200, {"ok": True, "aborted": True, "killed": killed}
+        return 200, {"ok": True, "aborted": found, "killed": killed}
+
+    def abort_job(self, jid: str) -> tuple[int, dict[str, Any]]:
+        proc = None
+        killed = False
+        with _JOBS_LOCK:
+            job = _JOBS.get(jid)
+            found = bool(job)
+            if job:
+                job["aborted"] = True
+                proc = job.get("proc")
+                qkey = job.get("session_id") or f"new-{jid}"
+                if job.get("status") == "queued":
+                    job["status"] = "done"
+                    job["ended_at"] = time.time()
+                q = _SESSION_QUEUE.get(qkey)
+                if q and jid in q:
+                    q[:] = [x for x in q if x != jid]
+                    if not q:
+                        _SESSION_QUEUE.pop(qkey, None)
+        if proc is not None and proc.poll() is None:
+            kill_proc_tree(proc.pid)
+            killed = True
+        return 200, {"ok": True, "aborted": found, "killed": killed}
 
     def rename_session(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         import subprocess
         title = str(body.get("title") or "").strip()[:80]
         if not title:
             return 400, {"error": "标题为空"}
-        with closing(self._db()) as conn:
+        with closing(self._db_ro()) as conn:
             exists = conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone()
         if not exists:
             return 404, {"error": "会话不存在"}
@@ -873,6 +1322,8 @@ class HermesAdapter(BaseAdapter):
         level = str(body.get("effort") or "").strip().lower()
         if level not in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
             return 400, {"error": "强度档位不合法"}
+        with _JOBS_LOCK:
+            _SESSION_EFFORT[sid] = level
         return 200, self._start_job(sid, f"/reasoning {level}")
 
     def list_models(self) -> tuple[int, dict[str, Any]]:
@@ -953,3 +1404,40 @@ class HermesAdapter(BaseAdapter):
         out["efforts"] = out["effort_levels"]
         out["default_effort"] = out["current_effort"]
         return 200, out
+
+    def sessions_fingerprint(self) -> Any:
+        try:
+            return sqlite_sig(_hermes_home() / "state.db")
+        except Exception:
+            return None
+
+    def session_fingerprint(self, sid: str) -> Any:
+        try:
+            dbp = _hermes_home() / "state.db"
+            if not dbp.is_file():
+                return None
+            db_sig = sqlite_sig(dbp)
+            with _FP_LOCK:
+                cached = _SESSION_FP_CACHE.get(sid)
+                if cached is not None and cached[0] == db_sig:
+                    return cached[1]
+            row_sig: Any = None
+            try:
+                with closing(sqlite3.connect(sqlite_ro_uri(dbp), uri=True, timeout=2.0)) as conn:
+                    s = conn.execute(
+                        "SELECT title, message_count, model FROM sessions WHERE id=?", (sid,)
+                    ).fetchone()
+                    m = conn.execute(
+                        "SELECT COUNT(*), MAX(id), MAX(timestamp) FROM messages WHERE session_id=?", (sid,)
+                    ).fetchone()
+                row_sig = (tuple(s) if s else None, tuple(m) if m else None)
+            except Exception:
+                row_sig = None
+            with _FP_LOCK:
+                _SESSION_FP_CACHE[sid] = (db_sig, row_sig)
+                if len(_SESSION_FP_CACHE) > 200:
+                    for k in list(_SESSION_FP_CACHE.keys())[:50]:
+                        _SESSION_FP_CACHE.pop(k, None)
+            return row_sig
+        except Exception:
+            return None

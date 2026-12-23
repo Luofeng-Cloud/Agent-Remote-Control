@@ -4,6 +4,7 @@ import {
   ChevronRight,
   CornerLeftUp,
   Download,
+  Eye,
   File as FileIcon,
   Folder,
   GitBranch,
@@ -11,7 +12,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import hljs from 'highlight.js';
+import DOMPurify from 'dompurify';
 import type {
   AgentId,
   DrawerTab,
@@ -20,7 +21,7 @@ import type {
   WorkspaceChanges,
 } from '../types';
 import { api, buildFileUrl } from '../lib/api';
-import { formatBytes, parseDiffLines, renderMarkdownHtml } from '../lib/markdown';
+import { enhanceCodeBlocks, formatBytes, loadHljs, parseDiffLines, renderMarkdownHtml } from '../lib/markdown';
 
 interface WorkspaceDrawerProps {
   open: boolean;
@@ -70,6 +71,39 @@ const TEXT_EXT = new Set([
   '.py', '.pyw', '.java', '.c', '.cpp', '.h', '.hpp', '.cs', '.go', '.rs', '.rb',
   '.php', '.sh', '.bash', '.ps1', '.bat', '.cmd', '.sql', '.log', '.ini', '.cfg', '.csv', '.tsv', '.diff', '.patch',
 ]);
+const EXT_TO_LANG: Record<string, string> = {
+  '.ts': 'typescript', '.tsx': 'typescript', '.js': 'javascript', '.jsx': 'javascript',
+  '.mjs': 'javascript', '.cjs': 'javascript', '.py': 'python', '.pyw': 'python',
+  '.json': 'json', '.jsonl': 'json', '.yaml': 'yaml', '.yml': 'yaml', '.toml': 'ini',
+  '.ini': 'ini', '.cfg': 'ini', '.xml': 'xml', '.html': 'xml', '.htm': 'xml',
+  '.css': 'css', '.scss': 'scss', '.sh': 'bash', '.bash': 'bash', '.ps1': 'powershell',
+  '.bat': 'dos', '.cmd': 'dos', '.sql': 'sql', '.go': 'go', '.rs': 'rust',
+  '.java': 'java', '.c': 'c', '.h': 'c', '.cpp': 'cpp', '.hpp': 'cpp',
+  '.cs': 'csharp', '.rb': 'ruby', '.php': 'php', '.diff': 'diff', '.patch': 'diff',
+};
+const MAX_HIGHLIGHT_CHARS = 50_000;
+const MAX_PREVIEW_CHARS = 200_000;
+const PLAIN_NO_AUTO_HL = new Set(['.log', '.txt', '.csv', '.tsv']);
+
+type XLSXWorkbook = {
+  SheetNames: string[];
+  Sheets: Record<string, unknown>;
+  utils: { sheet_to_html: (s: unknown) => string };
+};
+
+type PdfDocLike = {
+  numPages: number;
+  destroy?: () => void;
+  getPage: (n: number) => Promise<{
+    getViewport: (o: { scale: number }) => { width: number; height: number };
+    render: (o: unknown) => { promise: Promise<void> };
+  }>;
+};
+
+type PdfJsLibLike = {
+  GlobalWorkerOptions: { workerSrc: string };
+  getDocument: (u: string | { url: string; isEvalSupported?: boolean }) => { promise: Promise<PdfDocLike> };
+};
 
 export function WorkspaceDrawer({
   open,
@@ -97,21 +131,74 @@ export function WorkspaceDrawer({
   const [previewText, setPreviewText] = useState('');
   const [previewError, setPreviewError] = useState('');
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewTruncated, setPreviewTruncated] = useState(false);
+  const [previewHlSkipped, setPreviewHlSkipped] = useState(false);
+  const [highlightedPreviewHtml, setHighlightedPreviewHtml] = useState<string | null>(null);
+  const [xlsxSheets, setXlsxSheets] = useState<string[]>([]);
+  const [xlsxActive, setXlsxActive] = useState('');
+  const [codeWrap, setCodeWrap] = useState(false);
   const officeHostRef = useRef<HTMLDivElement | null>(null);
+  const mdPreviewRef = useRef<HTMLDivElement | null>(null);
+  const xlsxWbRef = useRef<XLSXWorkbook | null>(null);
+  const treeSeqRef = useRef(0);
+  const searchSeqRef = useRef(0);
+  const loadedRootRef = useRef<{ agentId: string; cwd: string } | null>(null);
+  const loadedPreviewKeyRef = useRef('');
+  const treePathRef = useRef('');
+  treePathRef.current = treePath;
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (document.querySelector('dialog[open]')) return;
+      onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    loadedRootRef.current = null;
+    loadedPreviewKeyRef.current = '';
+    treePathRef.current = '';
+    treeSeqRef.current += 1;
+    searchSeqRef.current += 1;
+    setTreePath('');
+    setTreeParent('');
+    setTreeEntries([]);
+    setTreeError('');
+    setFileQuery('');
+    setSearchResults(null);
+    setExpandedDiffs({});
+    setPreviewHtml('');
+    setPreviewText('');
+    setPreviewError('');
+    setPreviewTruncated(false);
+    setPreviewHlSkipped(false);
+    setHighlightedPreviewHtml(null);
+    setXlsxSheets([]);
+    setXlsxActive('');
+    xlsxWbRef.current = null;
+  }, [agentId]);
 
   const loadDirectory = useCallback(
     async (dirPath: string) => {
+      const seq = ++treeSeqRef.current;
       setTreeLoading(true);
       setTreeError('');
       try {
         const res = await api.listTree(agentId, dirPath);
+        if (seq !== treeSeqRef.current) return;
+        treePathRef.current = res.path;
         setTreePath(res.path);
         setTreeParent(res.parent || '');
         setTreeEntries(res.entries || []);
       } catch (err) {
+        if (seq !== treeSeqRef.current) return;
         setTreeError(err instanceof Error ? err.message : '目录加载失败');
       } finally {
-        setTreeLoading(false);
+        if (seq === treeSeqRef.current) setTreeLoading(false);
       }
     },
     [agentId]
@@ -119,14 +206,25 @@ export function WorkspaceDrawer({
 
   useEffect(() => {
     if (!open || tab !== 'files') return;
-    setFileQuery('');
-    setSearchResults(null);
-    void loadDirectory(cwd || '');
-  }, [open, tab, cwd, loadDirectory]);
+    const nextCwd = cwd || '';
+    const loaded = loadedRootRef.current;
+    const needsReset =
+      !treePathRef.current ||
+      !loaded ||
+      loaded.agentId !== agentId ||
+      loaded.cwd !== nextCwd;
+    if (needsReset) {
+      loadedRootRef.current = { agentId, cwd: nextCwd };
+      setFileQuery('');
+      setSearchResults(null);
+      void loadDirectory(nextCwd);
+    }
+  }, [open, tab, cwd, agentId, loadDirectory]);
 
   useEffect(() => {
     if (!open || tab !== 'files') return;
     const q = fileQuery.trim();
+    const seq = ++searchSeqRef.current;
     if (!q) {
       setSearchResults(null);
       return;
@@ -134,8 +232,10 @@ export function WorkspaceDrawer({
     const timer = window.setTimeout(async () => {
       try {
         const res = await api.searchFiles(agentId, treePath || cwd || '', q);
+        if (seq !== searchSeqRef.current) return;
         setSearchResults(res.items || []);
       } catch {
+        if (seq !== searchSeqRef.current) return;
         setSearchResults([]);
       }
     }, 220);
@@ -144,17 +244,35 @@ export function WorkspaceDrawer({
 
   // Preview rendering effect
   useEffect(() => {
-    if (!open || tab !== 'preview' || !previewTarget) return;
+    if (!open) {
+      loadedPreviewKeyRef.current = '';
+      return;
+    }
+    if (tab !== 'preview' || !previewTarget) return;
     let cancelled = false;
+    let pdfDoc: { destroy?: () => void } | null = null;
     const ext = (previewTarget.ext || `.${previewTarget.name.split('.').pop() || ''}`).toLowerCase();
+    const previewKey = `${agentId}::${previewTarget.path}`;
+    const canCache =
+      TEXT_EXT.has(ext) || IMAGE_EXT.has(ext) || VIDEO_EXT.has(ext) || AUDIO_EXT.has(ext);
+    if (canCache && loadedPreviewKeyRef.current === previewKey) {
+      return;
+    }
     const url = buildFileUrl(previewTarget.path, agentId, false);
 
     setPreviewHtml('');
     setPreviewText('');
     setPreviewError('');
+    setPreviewTruncated(false);
+    setPreviewHlSkipped(false);
+    setHighlightedPreviewHtml(null);
+    setXlsxSheets([]);
+    setXlsxActive('');
+    xlsxWbRef.current = null;
     if (officeHostRef.current) officeHostRef.current.innerHTML = '';
 
     if (IMAGE_EXT.has(ext) || VIDEO_EXT.has(ext) || AUDIO_EXT.has(ext)) {
+      loadedPreviewKeyRef.current = previewKey;
       setPreviewLoading(false);
       return;
     }
@@ -165,12 +283,29 @@ export function WorkspaceDrawer({
         if (TEXT_EXT.has(ext)) {
           const resp = await fetch(url, { credentials: 'same-origin' });
           if (!resp.ok) throw new Error(`读取失败 (${resp.status})`);
-          const txt = await resp.text();
+          const buf = await resp.arrayBuffer();
+          let txt = '';
+          try {
+            txt = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+          } catch {
+            try {
+              txt = new TextDecoder('gb18030').decode(buf);
+            } catch {
+              txt = new TextDecoder('utf-8').decode(buf);
+            }
+          }
           if (cancelled) return;
+          loadedPreviewKeyRef.current = previewKey;
           if (ext === '.md' || ext === '.markdown') {
-            setPreviewHtml(renderMarkdownHtml(txt));
+            setPreviewHtml(
+              renderMarkdownHtml(txt, {
+                baseFilePath: previewTarget.path,
+                resolveFileUrl: (absPath) => buildFileUrl(absPath, agentId, false),
+              })
+            );
           } else {
-            setPreviewText(txt.slice(0, 200_000));
+            setPreviewTruncated(txt.length > MAX_PREVIEW_CHARS);
+            setPreviewText(txt.slice(0, MAX_PREVIEW_CHARS));
           }
           return;
         }
@@ -179,9 +314,10 @@ export function WorkspaceDrawer({
           loadCssOnce('vendor/pdf_viewer.min.css');
           await loadScriptOnce('vendor/pdf.min.js');
           if (cancelled || !officeHostRef.current) return;
-          const pdfjsLib = (window as unknown as { pdfjsLib: { GlobalWorkerOptions: { workerSrc: string }; getDocument: (u: string) => { promise: Promise<{ numPages: number; getPage: (n: number) => Promise<{ getViewport: (o: { scale: number }) => { width: number; height: number }; render: (o: unknown) => { promise: Promise<void> } }> }> } } }).pdfjsLib;
+          const pdfjsLib = (window as unknown as { pdfjsLib: PdfJsLibLike }).pdfjsLib;
           pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
-          const doc = await pdfjsLib.getDocument(url).promise;
+          const doc = await pdfjsLib.getDocument({ url, isEvalSupported: false }).promise;
+          pdfDoc = doc;
           const host = officeHostRef.current;
           const maxPages = Math.min(doc.numPages, 15);
           for (let p = 1; p <= maxPages; p++) {
@@ -205,30 +341,40 @@ export function WorkspaceDrawer({
           await loadScriptOnce('vendor/jszip.min.js');
           await loadScriptOnce('vendor/docx-preview.min.js');
           const resp = await fetch(url, { credentials: 'same-origin' });
+          if (!resp.ok) throw new Error(`读取失败 (${resp.status})`);
           const blob = await resp.blob();
           if (cancelled || !officeHostRef.current) return;
-          const docx = (window as unknown as { docx: { renderAsync: (b: Blob, el: HTMLElement) => Promise<void> } }).docx;
-          await docx.renderAsync(blob, officeHostRef.current);
+          const docx = (window as unknown as { docx: { renderAsync: (b: Blob, el: HTMLElement, style?: unknown, opts?: { useBase64URL?: boolean }) => Promise<void> } }).docx;
+          await docx.renderAsync(blob, officeHostRef.current, undefined, { useBase64URL: true });
           return;
         }
 
         if (ext === '.xlsx' || ext === '.xls' || ext === '.xlsm') {
           await loadScriptOnce('vendor/xlsx.full.min.js');
           const resp = await fetch(url, { credentials: 'same-origin' });
+          if (!resp.ok) throw new Error(`读取失败 (${resp.status})`);
           const buf = await resp.arrayBuffer();
           if (cancelled || !officeHostRef.current) return;
-          const XLSX = (window as unknown as { XLSX: { read: (d: ArrayBuffer, o: { type: string }) => { SheetNames: string[]; Sheets: Record<string, unknown> }; utils: { sheet_to_html: (s: unknown) => string } } }).XLSX;
+          const XLSX = (window as unknown as { XLSX: { read: (d: ArrayBuffer, o: { type: string }) => XLSXWorkbook; utils: XLSXWorkbook['utils'] } }).XLSX;
           const wb = XLSX.read(buf, { type: 'array' });
-          const first = wb.SheetNames[0];
+          xlsxWbRef.current = wb;
+          const names = wb.SheetNames || [];
+          setXlsxSheets(names);
+          const first = names[0];
           if (first) {
-            officeHostRef.current.innerHTML = XLSX.utils.sheet_to_html(wb.Sheets[first]);
+            const rawHtml = XLSX.utils.sheet_to_html(wb.Sheets[first]);
+            setXlsxActive(first);
+            officeHostRef.current.innerHTML = DOMPurify.sanitize(rawHtml, {
+              USE_PROFILES: { html: true },
+            });
           }
           return;
         }
 
-        setPreviewError('该文件格式暂不支持内置预览，可点击右上角下载或直接打开。');
+        setPreviewError('该文件格式暂不支持内置预览，可点击右上角下载。');
       } catch (err) {
         if (!cancelled) {
+          loadedPreviewKeyRef.current = '';
           setPreviewError(err instanceof Error ? err.message : '预览失败');
         }
       } finally {
@@ -239,20 +385,77 @@ export function WorkspaceDrawer({
     void run();
     return () => {
       cancelled = true;
+      try {
+        pdfDoc?.destroy?.();
+      } catch {
+        // ignore pdf cleanup errors
+      }
     };
   }, [open, tab, previewTarget, agentId]);
 
-  if (!open) return null;
+  useEffect(() => {
+    if (!open || tab !== 'preview' || !previewHtml) return;
+    enhanceCodeBlocks(mdPreviewRef.current);
+  }, [open, tab, previewHtml]);
 
   const previewExt = previewTarget
     ? (previewTarget.ext || `.${previewTarget.name.split('.').pop() || ''}`).toLowerCase()
     : '';
+
+  useEffect(() => {
+    if (!previewText) {
+      setHighlightedPreviewHtml(null);
+      setPreviewHlSkipped(false);
+      return;
+    }
+    if (previewText.length > MAX_HIGHLIGHT_CHARS) {
+      setHighlightedPreviewHtml(null);
+      setPreviewHlSkipped(true);
+      return;
+    }
+    let cancelled = false;
+    setPreviewHlSkipped(false);
+    void loadHljs().then((hljs) => {
+      if (cancelled) return;
+      const lang = EXT_TO_LANG[previewExt];
+      try {
+        if (lang && hljs.getLanguage(lang)) {
+          setHighlightedPreviewHtml(hljs.highlight(previewText, { language: lang }).value);
+        } else if (PLAIN_NO_AUTO_HL.has(previewExt)) {
+          setHighlightedPreviewHtml(null);
+        } else {
+          setHighlightedPreviewHtml(hljs.highlightAuto(previewText).value);
+        }
+      } catch {
+        setHighlightedPreviewHtml(null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [previewText, previewExt]);
+
+  const renderXlsxSheet = (name: string) => {
+    const wb = xlsxWbRef.current;
+    if (!wb || !officeHostRef.current) return;
+    const sh = wb.Sheets[name];
+    if (!sh) return;
+    const rawHtml = wb.utils.sheet_to_html(sh);
+    officeHostRef.current.innerHTML = DOMPurify.sanitize(rawHtml, { USE_PROFILES: { html: true } });
+    setXlsxActive(name);
+  };
+
+  if (!open) return null;
+
+  const isCodePreview = Boolean(previewText && !previewLoading && !previewError && !previewHtml);
   const previewUrl = previewTarget ? buildFileUrl(previewTarget.path, agentId, false) : '';
 
   const listToRender = searchResults !== null ? searchResults : treeEntries;
 
   return (
-    <aside className="workspace-drawer" aria-label="工作区面板">
+    <>
+      <div className="drawer-backdrop" onClick={onClose} aria-hidden="true" />
+      <aside className="workspace-drawer" aria-label="工作区面板">
       <div className="drawer-head">
         <div className="drawer-tabs" role="tablist">
           <button
@@ -341,33 +544,57 @@ export function WorkspaceDrawer({
                 const openDiff = Boolean(expandedDiffs[f.path]);
                 return (
                   <div key={f.path} className="diff-file-card">
-                    <button
-                      type="button"
-                      className="diff-file-head"
-                      aria-expanded={openDiff}
-                      onClick={() =>
-                        setExpandedDiffs((prev) => ({ ...prev, [f.path]: !prev[f.path] }))
-                      }
-                    >
-                      {openDiff ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                      <span className="mono" style={{ fontWeight: 600 }}>
-                        {f.status}
-                      </span>
-                      <span className="tree-name mono">{f.path}</span>
-                      <span className="tabular mono" style={{ flexShrink: 0 }}>
-                        <span className="diff-stat-add">+{f.additions}</span>{' '}
-                        <span className="diff-stat-del">-{f.deletions}</span>
-                      </span>
-                    </button>
+                    <div className="diff-file-row">
+                      <button
+                        type="button"
+                        className="diff-file-head"
+                        aria-expanded={openDiff}
+                        onClick={() =>
+                          setExpandedDiffs((prev) => ({ ...prev, [f.path]: !prev[f.path] }))
+                        }
+                      >
+                        {openDiff ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                        <span className="mono" style={{ fontWeight: 600 }}>
+                          {f.status}
+                        </span>
+                        <span className="tree-name mono">{f.path}</span>
+                        <span className="tabular mono" style={{ flexShrink: 0 }}>
+                          <span className="diff-stat-add">+{f.additions}</span>{' '}
+                          <span className="diff-stat-del">-{f.deletions}</span>
+                        </span>
+                      </button>
+                      {f.status !== 'D' && f.abs_path ? (
+                        <button
+                          type="button"
+                          className="icon-btn diff-preview-btn"
+                          title="预览文件"
+                          aria-label={`预览文件 ${f.path}`}
+                          onClick={() => {
+                            const name = f.path.split(/[\\/]/).filter(Boolean).pop() || f.path;
+                            const dot = name.lastIndexOf('.');
+                            const ext = dot > 0 ? name.slice(dot).toLowerCase() : '';
+                            onSelectPreview({ name, path: f.abs_path, ext });
+                            onTabChange('preview');
+                          }}
+                        >
+                          <Eye size={14} />
+                        </button>
+                      ) : null}
+                    </div>
 
                     {openDiff && f.diff ? (
-                      <div className="diff-code">
-                        {parseDiffLines(f.diff).map((dl, i) => (
-                          <div key={i} className={`diff-line ${dl.kind}`}>
-                            {dl.text || ' '}
-                          </div>
-                        ))}
-                      </div>
+                      <>
+                        {f.truncated ? (
+                          <div className="preview-truncate-note">Diff 内容较长，已截断显示前 64KB</div>
+                        ) : null}
+                        <div className="diff-code">
+                          {parseDiffLines(f.diff).map((dl, i) => (
+                            <div key={i} className={`diff-line ${dl.kind}`}>
+                              {dl.text || ' '}
+                            </div>
+                          ))}
+                        </div>
+                      </>
                     ) : null}
                   </div>
                 );
@@ -388,6 +615,16 @@ export function WorkspaceDrawer({
                 value={fileQuery}
                 onChange={(e) => setFileQuery(e.target.value)}
               />
+              {fileQuery ? (
+                <button
+                  type="button"
+                  className="search-clear"
+                  aria-label="清除文件搜索"
+                  onClick={() => setFileQuery('')}
+                >
+                  <X size={13} />
+                </button>
+              ) : null}
             </div>
 
             {treePath && searchResults === null ? (
@@ -453,7 +690,7 @@ export function WorkspaceDrawer({
         ) : null}
 
         {tab === 'preview' ? (
-          <div>
+          <div className={`preview-pane${isCodePreview ? ' is-code' : ''}`}>
             {!previewTarget ? (
               <div style={{ color: 'var(--fg-muted)', fontSize: 'var(--text-sm)' }}>
                 点击对话中的文件卡片或「文件」列表中的任意文件即可在此预览。
@@ -464,17 +701,51 @@ export function WorkspaceDrawer({
                   <span className="tree-name mono" style={{ fontWeight: 600 }} title={previewTarget.path}>
                     {previewTarget.name}
                   </span>
-                  <a
-                    className="header-pill-btn"
-                    href={buildFileUrl(previewTarget.path, agentId, true)}
-                    download={previewTarget.name}
-                  >
-                    <Download size={14} />
-                    <span>下载</span>
-                  </a>
+                  <div className="preview-toolbar-actions">
+                    {isCodePreview ? (
+                      <button
+                        type="button"
+                        className={`header-pill-btn${codeWrap ? ' active' : ''}`}
+                        onClick={() => setCodeWrap((v) => !v)}
+                      >
+                        {codeWrap ? '取消换行' : '自动换行'}
+                      </button>
+                    ) : null}
+                    <a
+                      className="header-pill-btn"
+                      href={buildFileUrl(previewTarget.path, agentId, true)}
+                      download={previewTarget.name}
+                    >
+                      <Download size={14} />
+                      <span>下载</span>
+                    </a>
+                  </div>
                 </div>
 
-                <div className="preview-frame">
+                {xlsxSheets.length > 1 ? (
+                  <div className="xlsx-sheet-tabs" role="tablist" aria-label="工作表切换">
+                    {xlsxSheets.map((sh) => (
+                      <button
+                        key={sh}
+                        type="button"
+                        role="tab"
+                        aria-selected={xlsxActive === sh}
+                        className={`header-pill-btn${xlsxActive === sh ? ' active' : ''}`}
+                        onClick={() => renderXlsxSheet(sh)}
+                      >
+                        {sh}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+
+                {previewTruncated ? (
+                  <div className="preview-truncate-note">文件内容超过 200,000 字符，已截断显示</div>
+                ) : previewHlSkipped ? (
+                  <div className="preview-truncate-note">文件内容超过 50,000 字符，已跳过语法高亮以保持流畅</div>
+                ) : null}
+
+                <div className={`preview-frame${isCodePreview ? ' is-code' : ''}`}>
                   {previewLoading ? (
                     <div style={{ color: 'var(--fg-muted)', fontSize: 'var(--text-sm)' }}>正在渲染预览...</div>
                   ) : previewError ? (
@@ -486,15 +757,33 @@ export function WorkspaceDrawer({
                   ) : AUDIO_EXT.has(previewExt) ? (
                     <audio src={previewUrl} controls />
                   ) : previewHtml ? (
-                    <div className="prose" dangerouslySetInnerHTML={{ __html: previewHtml }} />
-                  ) : previewText ? (
-                    <pre
-                      className="mono"
-                      style={{ margin: 0, fontSize: 'var(--text-sm)', overflowX: 'auto', whiteSpace: 'pre-wrap' }}
-                      dangerouslySetInnerHTML={{
-                        __html: hljs.highlightAuto(previewText).value,
+                    <div
+                      ref={mdPreviewRef}
+                      className="prose"
+                      dangerouslySetInnerHTML={{ __html: previewHtml }}
+                      onClick={(e) => {
+                        const a = (e.target as HTMLElement | null)?.closest('a[data-local-file]');
+                        if (!a) return;
+                        e.preventDefault();
+                        const p = a.getAttribute('data-local-file') || '';
+                        if (!p) return;
+                        const name = p.split(/[\\/]/).filter(Boolean).pop() || p;
+                        const dot = name.lastIndexOf('.');
+                        const ext = dot > 0 ? name.slice(dot).toLowerCase() : '';
+                        onSelectPreview({ name, path: p, ext });
                       }}
                     />
+                  ) : previewText ? (
+                    highlightedPreviewHtml ? (
+                      <pre
+                        className={`preview-code-pre mono hljs${codeWrap ? ' wrap' : ''}`}
+                        dangerouslySetInnerHTML={{ __html: highlightedPreviewHtml }}
+                      />
+                    ) : (
+                      <pre className={`preview-code-pre mono${codeWrap ? ' wrap' : ''}`}>
+                        {previewText}
+                      </pre>
+                    )
                   ) : (
                     <div ref={officeHostRef} />
                   )}
@@ -504,6 +793,7 @@ export function WorkspaceDrawer({
           </div>
         ) : null}
       </div>
-    </aside>
+      </aside>
+    </>
   );
 }

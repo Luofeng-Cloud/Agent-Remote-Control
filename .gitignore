@@ -1,6 +1,7 @@
 # Secrets & local runtime configs
 .env
 .env.tmp
+*.tmp
 *-url.txt
 
 # Runtime state, logs, PIDs & metadata

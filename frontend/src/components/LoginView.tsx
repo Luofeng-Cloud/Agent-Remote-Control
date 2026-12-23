@@ -17,6 +17,8 @@ export function LoginView({ config, onSuccess }: LoginViewProps) {
     config?.mode === 'single'
       ? config.brands.find((b) => b.id === config.single_agent) || config.brands[0]
       : undefined;
+  const defaultBrand =
+    singleBrand || config?.brands.find((b) => b.id === 'antigravity');
 
   const title = singleBrand ? `${singleBrand.label} Remote` : 'Agent Remote Control';
   const subtitle = singleBrand ? singleBrand.badge : '远程任务控制台 · 本地代理网关';
@@ -45,7 +47,11 @@ export function LoginView({ config, onSuccess }: LoginViewProps) {
         <div className="login-brand">
           <div className="login-logo">
             <img
-              src={singleBrand ? singleBrand.icon : 'icon-192.png'}
+              src={
+                defaultBrand?.icon ||
+                (window as { __ARC_ICONS__?: Record<string, string> }).__ARC_ICONS__?.antigravity ||
+                'icons/antigravity.png'
+              }
               alt=""
               width={44}
               height={44}
@@ -66,7 +72,7 @@ export function LoginView({ config, onSuccess }: LoginViewProps) {
               autoComplete="username"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder={singleBrand ? singleBrand.id : 'hermes / mimo / claude / codex / kimi'}
+              placeholder={singleBrand ? singleBrand.id : '默认 admin（可留空）'}
             />
           </label>
           <label className="field-label">

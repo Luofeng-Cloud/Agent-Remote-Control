@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -32,9 +32,11 @@ interface SidebarProps {
   sessions: SessionSummary[];
   activeSessionId: string | null;
   runningIds: Set<string>;
+  sessionsLoading?: boolean;
   searchQuery: string;
   filterKey: string;
   user: string;
+  authMethod?: string;
   colorScheme: ColorSchemeMode;
   mobileOpen: boolean;
   onCloseMobile: () => void;
@@ -60,9 +62,11 @@ export function Sidebar({
   sessions,
   activeSessionId,
   runningIds,
+  sessionsLoading = false,
   searchQuery,
   filterKey,
   user,
+  authMethod,
   colorScheme,
   mobileOpen,
   onCloseMobile,
@@ -83,21 +87,37 @@ export function Sidebar({
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [switcherHint, setSwitcherHint] = useState('');
   const [menuSid, setMenuSid] = useState<string | null>(null);
-  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const [menuOpenUp, setMenuOpenUp] = useState(false);
 
   const isSingle = config?.mode === 'single';
-  const currentAgent = agents.find((a) => a.id === activeAgent) || agents[0];
-  const canSwitch = !isSingle && agents.length > 1;
+  const sortedAgents = [...agents].sort((a, b) => {
+    const ra = a.status?.ok !== false ? 0 : 1;
+    const rb = b.status?.ok !== false ? 0 : 1;
+    if (ra !== rb) return ra - rb;
+    return (a.label || a.id).localeCompare(b.label || b.id, 'en', { sensitivity: 'base' });
+  });
+  const currentAgent = sortedAgents.find((a) => a.id === activeAgent) || sortedAgents[0];
+  const fallbackBrand = config?.brands.find((b) => b.id === activeAgent);
+  const brandIcon = currentAgent?.icon || fallbackBrand?.icon || '';
+  const brandLabel = currentAgent?.label || fallbackBrand?.label || activeAgent;
+  const canSwitch = !isSingle && sortedAgents.length > 1;
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
-      if (menuContainerRef.current && !menuContainerRef.current.contains(e.target as Node)) {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest('.session-menu, .session-more-btn')) {
         setMenuSid(null);
+        setMenuOpenUp(false);
+      }
+      if (!target?.closest('.agent-switcher-menu, .brand-btn')) {
+        setSwitcherOpen(false);
+        setSwitcherHint('');
       }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setMenuSid(null);
+        setMenuOpenUp(false);
         setSwitcherOpen(false);
         setSwitcherHint('');
         if (mobileOpen) onCloseMobile();
@@ -171,14 +191,26 @@ export function Sidebar({
           aria-expanded={menuOpen}
           onClick={(e) => {
             e.stopPropagation();
-            setMenuSid(menuOpen ? null : s.id);
+            if (menuOpen) {
+              setMenuSid(null);
+              setMenuOpenUp(false);
+              return;
+            }
+            const btnRect = e.currentTarget.getBoundingClientRect();
+            const scrollRect = e.currentTarget.closest('.session-scroll')?.getBoundingClientRect();
+            const bottomBound = scrollRect ? Math.min(scrollRect.bottom, window.innerHeight) : window.innerHeight;
+            const topBound = scrollRect ? Math.max(scrollRect.top, 0) : 0;
+            const spaceBelow = bottomBound - btnRect.bottom;
+            const spaceAbove = btnRect.top - topBound;
+            setMenuOpenUp(spaceBelow < 140 && spaceAbove > spaceBelow);
+            setMenuSid(s.id);
           }}
         >
           <MoreHorizontal size={15} />
         </button>
 
         {menuOpen ? (
-          <div className="session-menu" role="menu" onClick={(e) => e.stopPropagation()}>
+          <div className={`session-menu${menuOpenUp ? ' open-up' : ''}`} role="menu" onClick={(e) => e.stopPropagation()}>
             {currentAgent?.capabilities.rename !== false ? (
               <button
                 type="button"
@@ -186,6 +218,7 @@ export function Sidebar({
                 role="menuitem"
                 onClick={() => {
                   setMenuSid(null);
+                  setMenuOpenUp(false);
                   onRenameSession(s.id, s.title);
                 }}
               >
@@ -200,6 +233,7 @@ export function Sidebar({
                 role="menuitem"
                 onClick={() => {
                   setMenuSid(null);
+                  setMenuOpenUp(false);
                   onPinSession(s.id, !s.pinned);
                 }}
               >
@@ -214,6 +248,7 @@ export function Sidebar({
                 role="menuitem"
                 onClick={() => {
                   setMenuSid(null);
+                  setMenuOpenUp(false);
                   onArchiveSession(s.id, !s.archived);
                 }}
               >
@@ -237,7 +272,6 @@ export function Sidebar({
       <aside
         className={`left-sidebar${mobileOpen ? ' mobile-open' : ''}`}
         aria-label="会话导航栏"
-        ref={menuContainerRef}
       >
         <div className="sidebar-head">
           <button
@@ -252,14 +286,18 @@ export function Sidebar({
             }}
             aria-expanded={canSwitch ? switcherOpen : undefined}
           >
-            <img
-              className="brand-icon"
-              src={currentAgent?.icon || `icons/${activeAgent}.png`}
-              alt=""
-              width={24}
-              height={24}
-            />
-            <span className="brand-title">{currentAgent?.label || activeAgent}</span>
+            {brandIcon ? (
+              <img
+                className="brand-icon"
+                src={brandIcon}
+                alt=""
+                width={24}
+                height={24}
+              />
+            ) : (
+              <span className="brand-icon" aria-hidden="true" />
+            )}
+            <span className="brand-title">{brandLabel}</span>
             {canSwitch ? <ChevronDown size={14} className="brand-caret" /> : null}
           </button>
 
@@ -279,7 +317,7 @@ export function Sidebar({
 
         {switcherOpen && canSwitch ? (
           <div className="agent-switcher-menu" role="menu">
-            {agents.map((ag) => {
+            {sortedAgents.map((ag) => {
               const isReady = ag.status?.ok !== false;
               const unreadyLabel =
                 ag.status?.cli === false
@@ -338,7 +376,7 @@ export function Sidebar({
               <Plus size={15} />
               <span>新建任务</span>
             </span>
-            <span className="kbd-hint">Ctrl+K</span>
+            <span className="kbd-hint">Ctrl+Alt+N</span>
           </button>
 
           <div className="search-box">
@@ -394,10 +432,16 @@ export function Sidebar({
 
           <div className="session-group-title">
             <span>{isArchivedView ? '已归档' : '最近会话'}</span>
-            <span className="tabular">{normalList.length}</span>
+            <span className="tabular">
+              {sessionsLoading && normalList.length === 0 && runningList.length === 0 ? '...' : normalList.length}
+            </span>
           </div>
           {normalList.length > 0 ? (
             normalList.map(renderRow)
+          ) : sessionsLoading && runningList.length === 0 ? (
+            <div style={{ padding: '14px 10px', fontSize: 'var(--text-sm)', color: 'var(--fg-faint)' }}>
+              加载会话中...
+            </div>
           ) : (
             <div style={{ padding: '14px 10px', fontSize: 'var(--text-sm)', color: 'var(--fg-faint)' }}>
               暂无匹配会话
@@ -406,16 +450,27 @@ export function Sidebar({
         </div>
 
         <footer className="sidebar-footer">
-          <div className="user-pill" title={`已登录账号：${user || 'admin'}`}>
-            <img
-              className="brand-icon"
-              src={currentAgent?.icon || `icons/${activeAgent}.png`}
-              alt=""
-              width={22}
-              height={22}
-            />
+          <div
+            className="user-pill"
+            title={
+              authMethod === 'tailscale'
+                ? `Tailscale 免密认证：${user || 'tailnet'}`
+                : `已登录账号：${user || 'admin'}`
+            }
+          >
+            {brandIcon ? (
+              <img
+                className="brand-icon"
+                src={brandIcon}
+                alt=""
+                width={22}
+                height={22}
+              />
+            ) : (
+              <span className="brand-icon" aria-hidden="true" />
+            )}
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {currentAgent?.label || activeAgent}
+              {brandLabel}
             </span>
           </div>
           <div className="footer-tools">
@@ -437,15 +492,17 @@ export function Sidebar({
             >
               <Search size={15} />
             </button>
-            <button
-              type="button"
-              className="icon-btn"
-              title="退出登录"
-              aria-label="退出登录"
-              onClick={onLogout}
-            >
-              <LogOut size={15} />
-            </button>
+            {authMethod !== 'tailscale' ? (
+              <button
+                type="button"
+                className="icon-btn"
+                title="退出登录"
+                aria-label="退出登录"
+                onClick={onLogout}
+              >
+                <LogOut size={15} />
+              </button>
+            ) : null}
           </div>
         </footer>
       </aside>

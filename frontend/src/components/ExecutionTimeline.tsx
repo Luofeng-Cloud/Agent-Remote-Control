@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { ChevronDown, ChevronRight, Terminal } from 'lucide-react';
 import { looksLikeUnifiedDiff, parseDiffLines } from '../lib/markdown';
 
@@ -15,7 +15,7 @@ interface ExecutionTimelineProps {
   defaultOpen?: boolean;
 }
 
-export function ExecutionTimeline({ steps, defaultOpen = false }: ExecutionTimelineProps) {
+export const ExecutionTimeline = memo(function ExecutionTimeline({ steps, defaultOpen = false }: ExecutionTimelineProps) {
   const [groupOpen, setGroupOpen] = useState(defaultOpen);
   const [openSteps, setOpenSteps] = useState<Record<string, boolean>>({});
 
@@ -84,4 +84,4 @@ export function ExecutionTimeline({ steps, defaultOpen = false }: ExecutionTimel
       ) : null}
     </div>
   );
-}
+});

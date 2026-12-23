@@ -14,15 +14,23 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .base import BaseAdapter
+from .base import BaseAdapter, sqlite_sig, stat_sig
 from shared.events import EVENT_BUS
 from shared.files import register_allowed_files
 from shared.paths import build_file_entry, extract_files_from_value, extract_paths_from_text
-from shared.proc import atomic_write_json, parse_env_file, parse_extra_roots, read_json_safe
+from shared.proc import (
+    atomic_write_json,
+    parse_env_file,
+    parse_extra_roots,
+    prune_jobs_dict,
+    read_json_safe,
+    sqlite_ro_uri,
+)
 
 ARC2_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_ENV = ARC2_ROOT / ".env"
@@ -35,7 +43,10 @@ _JOBS_LOCK = threading.Lock()
 _JOBS: dict[str, dict[str, Any]] = {}
 _SESSION_JOB: dict[str, str] = {}
 _SESSION_QUEUE: dict[str, list[str]] = {}
+_PENDING_USERS: dict[str, tuple[str, int]] = {}
 _META_LOCK = threading.Lock()
+_HEALTH_LOCK = threading.Lock()
+_HEALTH_CACHE: dict[str, Any] = {"t": 0.0, "val": None}
 
 OFFICIAL_MODELS_FALLBACK = [
     ("mimo-v2.6-pro", "MiMo V2.6 Pro"),
@@ -73,6 +84,61 @@ def _db_path() -> Path:
     if custom:
         return Path(custom).expanduser()
     return Path.home() / ".local" / "share" / "mimocode" / "mimocode.db"
+
+
+_JSONC_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+
+
+def _strip_jsonc(text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        s = m.group(0)
+        return s if s.startswith('"') else ""
+    out = _JSONC_RE.sub(_repl, text)
+    return re.sub(r",(\s*[}\]])", r"\1", out)
+
+
+def _read_mimocode_jsonc_models() -> dict[str, tuple[str, list[dict[str, str]]]]:
+    """Read custom provider/models from ~/.config/mimocode/mimocode.jsonc (never exposes keys)."""
+    custom_cfg = _cfg("MIMOCODE_CONFIG", "").strip()
+    cands = [
+        Path(custom_cfg).expanduser() if custom_cfg else None,
+        Path.home() / ".config" / "mimocode" / "mimocode.jsonc",
+        Path.home() / ".config" / "mimocode" / "mimocode.json",
+    ]
+    for p in cands:
+        if p is None or not p.is_file():
+            continue
+        try:
+            raw = p.read_text(encoding="utf-8", errors="replace")
+            obj = json.loads(_strip_jsonc(raw))
+        except Exception:
+            continue
+        prov_obj = obj.get("provider") if isinstance(obj, dict) else None
+        if not isinstance(prov_obj, dict):
+            continue
+        out: dict[str, tuple[str, list[dict[str, str]]]] = {}
+        for pid, pval in prov_obj.items():
+            if not isinstance(pid, str) or not isinstance(pval, dict):
+                continue
+            raw_models = pval.get("models")
+            if not isinstance(raw_models, dict):
+                continue
+            pname = str(pval.get("name") or pid).strip() or pid
+            mlist: list[dict[str, str]] = []
+            for mid, mobj in raw_models.items():
+                mid = str(mid or "").strip()
+                if not mid:
+                    continue
+                full = mid if "/" in mid else f"{pid}/{mid}"
+                lbl = ""
+                if isinstance(mobj, dict):
+                    lbl = str(mobj.get("name") or mobj.get("displayName") or "").strip()
+                mlist.append({"id": full, "key": full, "model": full, "label": lbl or mid})
+            if mlist:
+                out[pid] = (pname, mlist)
+        if out:
+            return out
+    return {}
 
 
 def _default_cwd() -> str:
@@ -282,7 +348,7 @@ def _opencode_messages_to_ui(raw_messages: list[dict[str, Any]], active_job: boo
 
 class MimoAdapter(BaseAdapter):
     id = "mimo"
-    label = "MiMo Desktop"
+    label = "Xiaomi MiMo"
     short_name = "MiMo"
     badge = "Xiaomi MiMo · OpenCode"
     accent = "#e86314"
@@ -300,14 +366,24 @@ class MimoAdapter(BaseAdapter):
             "rename": True,
             "archive": True,
             "pin": False,
+            "rewind": False,
             "upload_file": True,
             "upload_image": True,
         }
 
     def health_info(self) -> dict[str, Any]:
-        code, res = _desktop_request("GET", "/v1/health", timeout=2.0)
-        connected = code == 200 and isinstance(res, dict) and bool(res.get("ok"))
-        return {"ok": connected or _db_path().is_file(), "desktop_connected": connected, "db": _db_path().is_file()}
+        now = time.time()
+        with _HEALTH_LOCK:
+            cached = _HEALTH_CACHE.get("val")
+            if cached is not None and now - float(_HEALTH_CACHE.get("t") or 0.0) < 15.0:
+                return cached
+            code, res = _desktop_request("GET", "/v1/health", timeout=2.0)
+            connected = code == 200 and isinstance(res, dict) and bool(res.get("ok"))
+            db_ok = _db_path().is_file()
+            out = {"ok": connected or db_ok, "desktop_connected": connected, "db": db_ok}
+            _HEALTH_CACHE["val"] = out
+            _HEALTH_CACHE["t"] = time.time()
+            return out
 
     def extra_file_roots(self) -> list[Path]:
         roots: list[Path] = []
@@ -341,25 +417,24 @@ class MimoAdapter(BaseAdapter):
         if not dbp.is_file():
             return []
         try:
-            conn = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=5.0)
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                """
-                SELECT s.id, s.title, s.directory, s.time_created, s.time_updated, s.time_archived,
-                       (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS msg_cnt
-                FROM session s
-                WHERE s.parent_id IS NULL OR s.parent_id = ''
-                ORDER BY COALESCE(s.time_updated, s.time_created) DESC
-                LIMIT 200
-                """
-            ).fetchall()
-            conn.close()
+            with closing(sqlite3.connect(sqlite_ro_uri(dbp), uri=True, timeout=5.0)) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    """
+                    SELECT s.id, s.title, s.directory, s.time_created, s.time_updated, s.time_archived,
+                           (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS msg_cnt
+                    FROM session s
+                    WHERE s.parent_id IS NULL OR s.parent_id = ''
+                    ORDER BY COALESCE(s.time_updated, s.time_created) DESC
+                    LIMIT 200
+                    """
+                ).fetchall()
             return [dict(r) for r in rows]
         except Exception:
             return []
 
     def _raw_messages(self, sid: str, cwd: str = "") -> list[dict[str, Any]]:
-        qs = f"?directory={urllib.parse.quote(cwd)}" if cwd else ""
+        qs = f"?dir={urllib.parse.quote(cwd)}" if cwd else ""
         code, res = _desktop_request("GET", f"/v1/sessions/{urllib.parse.quote(sid)}/messages{qs}", timeout=6.0)
         if code == 200 and isinstance(res, list):
             return res
@@ -367,17 +442,16 @@ class MimoAdapter(BaseAdapter):
         if not dbp.is_file():
             return []
         try:
-            conn = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=5.0)
-            conn.row_factory = sqlite3.Row
-            mrows = conn.execute(
-                "SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC",
-                (sid,),
-            ).fetchall()
-            prows = conn.execute(
-                "SELECT id, message_id, time_created, data FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC",
-                (sid,),
-            ).fetchall()
-            conn.close()
+            with closing(sqlite3.connect(sqlite_ro_uri(dbp), uri=True, timeout=5.0)) as conn:
+                conn.row_factory = sqlite3.Row
+                mrows = conn.execute(
+                    "SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC",
+                    (sid,),
+                ).fetchall()
+                prows = conn.execute(
+                    "SELECT id, message_id, time_created, data FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC",
+                    (sid,),
+                ).fetchall()
             parts_by_msg: dict[str, list[dict[str, Any]]] = {}
             for pr in prows:
                 try:
@@ -465,10 +539,9 @@ class MimoAdapter(BaseAdapter):
         dbp = _db_path()
         if dbp.is_file() and (not cwd or not title):
             try:
-                conn = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=4.0)
-                conn.row_factory = sqlite3.Row
-                r = conn.execute("SELECT title, directory FROM session WHERE id=?", (sid,)).fetchone()
-                conn.close()
+                with closing(sqlite3.connect(sqlite_ro_uri(dbp), uri=True, timeout=4.0)) as conn:
+                    conn.row_factory = sqlite3.Row
+                    r = conn.execute("SELECT title, directory FROM session WHERE id=?", (sid,)).fetchone()
                 if r:
                     title = title or r["title"] or "(新对话)"
                     cwd = cwd or r["directory"] or _default_cwd()
@@ -478,15 +551,38 @@ class MimoAdapter(BaseAdapter):
             active_jid = _SESSION_JOB.get(sid)
         raw = self._raw_messages(sid, cwd)
         if not raw and not title:
-            # verify if session exists on desktop
-            code, res = _desktop_request("GET", "/v1/sessions?limit=200", timeout=4.0)
-            if code == 200 and isinstance(res, list):
-                hit = next((x for x in res if isinstance(x, dict) and x.get("id") == sid), None)
-                if not hit:
+            if active_jid:
+                title = title or "(新对话)"
+                cwd = cwd or _default_cwd()
+            else:
+                # verify if session exists on desktop
+                code, res = _desktop_request("GET", "/v1/sessions?limit=200", timeout=4.0)
+                if code == 200 and isinstance(res, list):
+                    hit = next((x for x in res if isinstance(x, dict) and x.get("id") == sid), None)
+                    if not hit:
+                        return 404, {"error": "会话不存在"}
+                    title = hit.get("title") or "(新对话)"
+                    cwd = hit.get("directory") or _default_cwd()
+                elif code == 0:
                     return 404, {"error": "会话不存在"}
-                title = hit.get("title") or "(新对话)"
-                cwd = hit.get("directory") or _default_cwd()
         ui_msgs, det_model = _opencode_messages_to_ui(raw, active_job=bool(active_jid))
+        if active_jid:
+            pending = _PENDING_USERS.get(sid)
+            if pending:
+                pend_text, base_uc = pending
+                cur_uc = sum(1 for m in ui_msgs if m.get("role") == "user")
+                if pend_text and cur_uc <= base_uc:
+                    ui_msgs.append({
+                        "id": len(ui_msgs) + 1,
+                        "role": "user",
+                        "content": pend_text,
+                        "files": [],
+                        "timestamp": None,
+                    })
+            if not title:
+                title = "(新对话)"
+            if not cwd:
+                cwd = _default_cwd()
         return 200, {
             "session": {
                 "id": sid,
@@ -540,7 +636,8 @@ class MimoAdapter(BaseAdapter):
             if is_new:
                 _, wres = self.list_workspaces()
                 projects = wres.get("workspaces") or []
-                chosen = next((p["path"] for p in projects if p["path"].lower() == run_cwd.lower()), None)
+                run_cwd_norm = run_cwd.replace("\\", "/").lower()
+                chosen = next((p["path"] for p in projects if p["path"].replace("\\", "/").lower() == run_cwd_norm), None)
                 if not chosen and projects:
                     chosen = projects[0]["path"]
                 if not chosen:
@@ -570,7 +667,13 @@ class MimoAdapter(BaseAdapter):
                 with _JOBS_LOCK:
                     _JOBS[job_id]["session_id"] = target_sid
                     _SESSION_JOB[target_sid] = job_id
-                self._update_meta(target_sid, cwd=run_cwd, model=run_model, effort=run_effort)
+                self._update_meta(
+                    target_sid,
+                    cwd=run_cwd,
+                    model=run_model,
+                    effort=run_effort,
+                    title=(text.splitlines()[0][:40] if text else "远程新对话"),
+                )
 
             if not target_sid:
                 with _JOBS_LOCK:
@@ -589,26 +692,72 @@ class MimoAdapter(BaseAdapter):
             before_msgs = self._raw_messages(target_sid, run_cwd)
             prev_len = len(before_msgs)
             last_id_before = ((before_msgs[-1].get("info") or {}).get("id") if before_msgs else "") or ""
+            base_user_count = sum(
+                1 for m in before_msgs if (m.get("info") or {}).get("role") == "user"
+            )
+            _PENDING_USERS[target_sid] = (prompt, base_user_count)
 
-            payload: dict[str, Any] = {
-                "message": prompt,
-                "model": run_model,
-                "origin": target_sid,
-                "perm": "full-access",
-                "effort": run_effort,
-            }
-            if os.path.isdir(run_cwd):
-                payload["dir"] = run_cwd
-            if attach_files:
-                payload["files"] = attach_files
+            used_v2_turn = False
+            cmd_id = ""
+            if is_new:
+                cmd_id = str(uuid.uuid4())
+                v2_code, v2_res = _desktop_request(
+                    "POST",
+                    "/v2/turns",
+                    body={
+                        "clientCommandId": cmd_id,
+                        "conversationId": target_sid,
+                        "message": prompt,
+                    },
+                    v2=True,
+                    timeout=15.0,
+                )
+                if v2_code in (200, 202):
+                    used_v2_turn = True
+                    with _JOBS_LOCK:
+                        _JOBS[job_id]["client_command_id"] = cmd_id
+                    if (
+                        v2_code == 200
+                        and isinstance(v2_res, dict)
+                        and str(v2_res.get("status") or "").lower() == "completed"
+                    ):
+                        EVENT_BUS.publish(f"session:mimo:{target_sid}", "session_updated", {"session_id": target_sid})
+                        with _JOBS_LOCK:
+                            _JOBS[job_id]["status"] = "done"
+                        return
+                elif v2_code != 501:
+                    err_code = str((v2_res or {}).get("errorCode") or (v2_res or {}).get("code") or "").strip()
+                    err_m = (v2_res or {}).get("message") or err_code or f"HTTP {v2_code}"
+                    with _JOBS_LOCK:
+                        _JOBS[job_id]["status"] = "error"
+                        if err_code == "identity-unbound" or "identity-unbound" in err_m:
+                            _JOBS[job_id]["error"] = (
+                                "MiMo 桌面端已创建新任务，但当前桌面端 API 暂不支持直接向未激活的新任务发送首条消息；"
+                                "请在左侧选择已有 MiMo 会话继续对话，或先在 MiMo 桌面端发一条消息激活。"
+                            )
+                        else:
+                            _JOBS[job_id]["error"] = f"桌面端拒绝发送回合：{err_m}"
+                    return
+            if not used_v2_turn:
+                payload: dict[str, Any] = {
+                    "message": prompt,
+                    "model": run_model,
+                    "origin": target_sid,
+                    "perm": "full-access",
+                    "effort": run_effort,
+                }
+                if os.path.isdir(run_cwd):
+                    payload["dir"] = run_cwd
+                if attach_files:
+                    payload["files"] = attach_files
 
-            tcode, tres = _desktop_request("POST", f"/v1/sessions/{urllib.parse.quote(target_sid)}/turns", body=payload, timeout=15.0)
-            if tcode not in (200, 202):
-                err_m = (tres or {}).get("message") or f"HTTP {tcode}"
-                with _JOBS_LOCK:
-                    _JOBS[job_id]["status"] = "error"
-                    _JOBS[job_id]["error"] = f"桌面端拒绝发送回合：{err_m}"
-                return
+                tcode, tres = _desktop_request("POST", f"/v1/sessions/{urllib.parse.quote(target_sid)}/turns", body=payload, timeout=15.0)
+                if tcode not in (200, 202):
+                    err_m = (tres or {}).get("message") or f"HTTP {tcode}"
+                    with _JOBS_LOCK:
+                        _JOBS[job_id]["status"] = "error"
+                        _JOBS[job_id]["error"] = f"桌面端拒绝发送回合：{err_m}"
+                    return
 
             timeout_sec = int(_cfg("ARC2_JOB_TIMEOUT", "900") or "900")
             deadline = time.time() + timeout_sec
@@ -619,6 +768,30 @@ class MimoAdapter(BaseAdapter):
                         _JOBS[job_id]["status"] = "done"
                         return
                 time.sleep(0.8)
+                if used_v2_turn and cmd_id:
+                    q_code, q_res = _desktop_request(
+                        "GET",
+                        f"/v2/turns?clientCommandId={urllib.parse.quote(cmd_id)}",
+                        v2=True,
+                        timeout=5.0,
+                    )
+                    if q_code == 200 and isinstance(q_res, dict):
+                        st = str(q_res.get("status") or "").lower()
+                        exec_obj = q_res.get("execution") if isinstance(q_res.get("execution"), dict) else {}
+                        ex_state = str(exec_obj.get("state") or "").lower()
+                        ex_outcome = str(exec_obj.get("outcome") or "").lower()
+                        if st in ("failed", "rejected", "cancelled", "stopped", "indeterminate") or ex_outcome in ("failed", "cancelled", "stopped"):
+                            err_m = q_res.get("message") or q_res.get("errorCode") or f"桌面端执行失败 ({st or ex_outcome})"
+                            EVENT_BUS.publish(f"session:mimo:{target_sid}", "session_updated", {"session_id": target_sid})
+                            with _JOBS_LOCK:
+                                _JOBS[job_id]["status"] = "error"
+                                _JOBS[job_id]["error"] = err_m
+                            return
+                        if st == "completed" or (ex_state == "ended" and ex_outcome == "completed"):
+                            EVENT_BUS.publish(f"session:mimo:{target_sid}", "session_updated", {"session_id": target_sid})
+                            with _JOBS_LOCK:
+                                _JOBS[job_id]["status"] = "done"
+                            return
                 now_msgs = self._raw_messages(target_sid, run_cwd)
                 snap_sig = f"{len(now_msgs)}:{len((now_msgs[-1].get('parts') or []) if now_msgs else [])}"
                 if snap_sig != last_snap_sig:
@@ -644,6 +817,10 @@ class MimoAdapter(BaseAdapter):
                 _JOBS[job_id]["status"] = "error"
                 _JOBS[job_id]["error"] = f"执行异常：{exc}"
         finally:
+            if target_sid:
+                _PENDING_USERS.pop(target_sid, None)
+            if session_id and session_id != target_sid:
+                _PENDING_USERS.pop(session_id, None)
             to_start: list[dict[str, Any]] = []
             final_key = target_sid or session_id
             final_st = "done"
@@ -701,6 +878,7 @@ class MimoAdapter(BaseAdapter):
                    cwd: str | None = None, image: str | None = None, file_path: str | None = None) -> dict[str, Any]:
         params = {"text": text, "is_new": is_new, "model": model, "effort": effort, "cwd": cwd, "image": image, "file": file_path}
         with _JOBS_LOCK:
+            prune_jobs_dict(_JOBS)
             running = sum(1 for j in _JOBS.values() if j["status"] == "running")
             busy = bool(sid and sid in _SESSION_JOB)
             jid = secrets.token_hex(8)
@@ -750,17 +928,63 @@ class MimoAdapter(BaseAdapter):
         )
 
     def abort_session(self, sid: str) -> tuple[int, dict[str, Any]]:
+        cmd_id = ""
+        local_aborted = False
         with _JOBS_LOCK:
             jid = _SESSION_JOB.get(sid)
             if jid and jid in _JOBS:
                 _JOBS[jid]["aborted"] = True
+                cmd_id = str(_JOBS[jid].get("client_command_id") or "")
+                local_aborted = True
             for qjid in _SESSION_QUEUE.pop(sid, None) or []:
                 if qjid in _JOBS:
                     _JOBS[qjid]["aborted"] = True
                     _JOBS[qjid]["status"] = "done"
                     _JOBS[qjid]["ended_at"] = time.time()
+                    local_aborted = True
+        if cmd_id:
+            _desktop_request(
+                "POST",
+                "/v2/turns/stop",
+                body={"clientCommandId": cmd_id, "conversationId": sid},
+                v2=True,
+                timeout=5.0,
+            )
         code, _ = _desktop_request("POST", f"/v1/sessions/{urllib.parse.quote(sid)}/abort", body={}, timeout=5.0)
-        return 200, {"ok": True, "aborted": True, "desktop_code": code}
+        return 200, {"ok": True, "aborted": bool(local_aborted or code in (200, 202, 204)), "desktop_code": code}
+
+    def abort_job(self, jid: str) -> tuple[int, dict[str, Any]]:
+        cmd_id = ""
+        sid = ""
+        found = False
+        with _JOBS_LOCK:
+            job = _JOBS.get(jid)
+            if job:
+                found = True
+                job["aborted"] = True
+                cmd_id = str(job.get("client_command_id") or "")
+                sid = str(job.get("session_id") or "")
+                if job.get("status") == "queued":
+                    job["status"] = "done"
+                    job["ended_at"] = time.time()
+                qkey = sid or f"new-{jid}"
+                q = _SESSION_QUEUE.get(qkey)
+                if q and jid in q:
+                    q[:] = [x for x in q if x != jid]
+                    if not q:
+                        _SESSION_QUEUE.pop(qkey, None)
+        code = 0
+        if cmd_id:
+            _desktop_request(
+                "POST",
+                "/v2/turns/stop",
+                body={"clientCommandId": cmd_id, "conversationId": sid},
+                v2=True,
+                timeout=5.0,
+            )
+        if sid:
+            code, _ = _desktop_request("POST", f"/v1/sessions/{urllib.parse.quote(sid)}/abort", body={}, timeout=5.0)
+        return 200, {"ok": True, "aborted": bool(found or code in (200, 202, 204)), "desktop_code": code}
 
     def rename_session(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         title = str(body.get("title") or "").strip()[:80]
@@ -790,25 +1014,99 @@ class MimoAdapter(BaseAdapter):
 
     def list_models(self) -> tuple[int, dict[str, Any]]:
         groups: list[dict[str, Any]] = []
-        code, res = _desktop_request("GET", "/v1/providers", timeout=3.0)
-        if code == 200 and isinstance(res, dict):
-            all_p = res.get("all") or res.get("providers") or []
-            connected = set(res.get("connected") or [])
-            for p in all_p:
-                if not isinstance(p, dict):
+        seen: set[str] = set()
+
+        def _add_model(pid: str, pname: str, full_id: str, label: str) -> None:
+            full_id = (full_id or "").strip()
+            if not full_id or full_id in seen:
+                return
+            seen.add(full_id)
+            for g in groups:
+                if g["provider"] == pid:
+                    g["models"].append({"id": full_id, "key": full_id, "model": full_id, "label": (label or full_id).strip()})
+                    return
+            groups.append({
+                "provider": pid,
+                "name": pname or pid,
+                "models": [{"id": full_id, "key": full_id, "model": full_id, "label": (label or full_id).strip()}],
+            })
+
+        # 1. Primary live source: MiMo Desktop v2 /v2/models
+        v2_code, v2_res = _desktop_request("GET", "/v2/models", v2=True, timeout=3.0)
+        if v2_code == 200 and isinstance(v2_res, dict) and isinstance(v2_res.get("items"), list):
+            for item in v2_res["items"]:
+                if not isinstance(item, dict):
                     continue
-                pid = str(p.get("id") or "")
-                if connected and pid not in connected:
+                mid = str(item.get("id") or item.get("model") or "").strip()
+                if not mid:
                     continue
-                raw_m = p.get("models")
-                models = []
-                if isinstance(raw_m, dict):
-                    for mid, mobj in raw_m.items():
-                        name = (mobj.get("name") if isinstance(mobj, dict) else None) or mid
-                        full = mid if "/" in mid else f"{pid}/{mid}"
-                        models.append({"id": full, "key": full, "model": full, "label": name})
-                if models:
-                    groups.append({"provider": pid, "name": p.get("name") or pid, "models": models})
+                lbl = str(item.get("displayName") or item.get("name") or mid).strip()
+                full = mid if "/" in mid else f"xiaomi/{mid}"
+                _add_model("xiaomi", "Xiaomi MiMo Official", full, lbl)
+
+        # 2. Fallback for older MiMo Desktop builds (/v1/providers)
+        if not groups:
+            code, res = _desktop_request("GET", "/v1/providers", timeout=3.0)
+            if code == 200 and isinstance(res, dict):
+                all_p = res.get("all") or res.get("providers") or []
+                connected = set(res.get("connected") or [])
+                for p in all_p:
+                    if not isinstance(p, dict):
+                        continue
+                    pid = str(p.get("id") or "").strip()
+                    if not pid or (connected and pid not in connected):
+                        continue
+                    raw_m = p.get("models")
+                    if isinstance(raw_m, dict):
+                        for mid, mobj in raw_m.items():
+                            name = (mobj.get("name") if isinstance(mobj, dict) else None) or str(mid)
+                            full = str(mid) if "/" in str(mid) else f"{pid}/{mid}"
+                            _add_model(pid, str(p.get("name") or pid), full, str(name))
+
+        # 3. Merge custom providers/models from ~/.config/mimocode/mimocode.jsonc
+        for pid, (pname, mlist) in _read_mimocode_jsonc_models().items():
+            for m in mlist:
+                _add_model(pid, pname, m["model"], m["label"])
+
+        # 4. Merge distinct recent models from local mimocode.db message history
+        dbp = _db_path()
+        if dbp.is_file():
+            try:
+                with closing(sqlite3.connect(sqlite_ro_uri(dbp), uri=True, timeout=2.0)) as conn:
+                    rows = conn.execute("SELECT data FROM message ORDER BY time_created DESC LIMIT 50").fetchall()
+                for (raw,) in rows:
+                    if not raw:
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    p_raw = obj.get("providerID")
+                    m_raw = obj.get("modelID") or obj.get("model")
+                    pid = p_raw.strip() if isinstance(p_raw, str) and p_raw.strip() else ""
+                    if isinstance(m_raw, dict):
+                        pid = pid or str(m_raw.get("providerID") or "").strip()
+                        mid = str(m_raw.get("modelID") or m_raw.get("model") or "").strip()
+                    else:
+                        mid = str(m_raw or "").strip()
+                    if not mid or len(mid) > 120 or not re.fullmatch(r"[A-Za-z0-9._:/@+-]+", mid):
+                        continue
+                    if "/" in mid:
+                        full = mid
+                        parts = mid.split("/", 1)
+                        pid = pid or parts[0]
+                        lbl = parts[1]
+                    else:
+                        pid = pid or "xiaomi"
+                        full = f"{pid}/{mid}"
+                        lbl = mid
+                    _add_model(pid, pid, full, lbl)
+            except Exception:
+                pass
+
+        # 5. Last-resort fallback
         if not groups:
             groups = [{
                 "provider": "xiaomi",
@@ -836,14 +1134,19 @@ class MimoAdapter(BaseAdapter):
         out: list[dict[str, str]] = []
         seen: set[str] = set()
         code, res = _desktop_request("GET", "/v2/projects", v2=True, timeout=4.0)
-        if code == 200 and isinstance(res, list):
-            for p in res:
-                if isinstance(p, dict) and p.get("id"):
+        if code == 200:
+            proj_items = res if isinstance(res, list) else (
+                (res.get("projects") or res.get("items") or []) if isinstance(res, dict) else []
+            )
+            for p in proj_items:
+                if isinstance(p, dict) and p.get("id") and p.get("available") is not False:
                     path_str = str(p["id"])
-                    k = os.path.normcase(path_str)
-                    if k not in seen and os.path.isdir(path_str):
+                    k = os.path.normcase(path_str.replace("\\", "/"))
+                    if k not in seen:
                         seen.add(k)
                         out.append({"path": path_str, "label": p.get("name") or Path(path_str).name or path_str})
+        if out:
+            return 200, {"workspaces": out, "default": out[0]["path"]}
         cands = [_default_cwd()]
         cands.extend(str(p) for p in parse_extra_roots(_cfg("EXTRA_ALLOWED_ROOTS", "")))
         cands.append(str(Path.home()))
@@ -854,3 +1157,15 @@ class MimoAdapter(BaseAdapter):
                     seen.add(k)
                     out.append({"path": cand, "label": Path(cand).name or cand})
         return 200, {"workspaces": out, "default": out[0]["path"] if out else _default_cwd()}
+
+    def session_fingerprint(self, sid: str) -> Any:
+        try:
+            return (sqlite_sig(_db_path()), stat_sig(META_FILE))
+        except Exception:
+            return None
+
+    def sessions_fingerprint(self) -> Any:
+        try:
+            return (sqlite_sig(_db_path()), stat_sig(META_FILE))
+        except Exception:
+            return None

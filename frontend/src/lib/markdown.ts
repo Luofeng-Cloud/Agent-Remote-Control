@@ -1,18 +1,158 @@
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
-import hljs from 'highlight.js';
+
+type HljsModule = typeof import('highlight.js')['default'];
+let hljsPromise: Promise<HljsModule> | null = null;
+
+export function loadHljs(): Promise<HljsModule> {
+  if (!hljsPromise) {
+    hljsPromise = import('highlight.js').then((m) => m.default);
+  }
+  return hljsPromise;
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fall through to legacy fallback
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 marked.setOptions({
   gfm: true,
   breaks: true,
 });
 
-export function renderMarkdownHtml(raw: string): string {
+export interface MarkdownRenderOptions {
+  baseFilePath?: string;
+  resolveFileUrl?: (absPath: string) => string;
+}
+
+function decodeFileUriToPath(href: string): string {
+  let s = href.trim();
+  if (/^file:\/\/\//i.test(s)) s = s.slice(7);
+  else if (/^file:\/\//i.test(s)) s = s.slice(7);
+  s = s.split('#', 1)[0].split('?', 1)[0];
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    // keep raw if malformed percent-encoding
+  }
+  if (/^\/[A-Za-z]:/.test(s)) s = s.slice(1);
+  return s;
+}
+
+function resolveRelativeFsPath(baseFilePath: string, relHref: string): string {
+  const cleanRel = relHref.split('#', 1)[0].split('?', 1)[0].trim();
+  let decoded = cleanRel;
+  try {
+    decoded = decodeURIComponent(cleanRel);
+  } catch {
+    // keep raw
+  }
+  const sep = baseFilePath.includes('\\') ? '\\' : '/';
+  const normBase = baseFilePath.replace(/\\/g, '/');
+  const slashIdx = normBase.lastIndexOf('/');
+  const baseDir = slashIdx >= 0 ? normBase.slice(0, slashIdx) : '';
+  const parts = baseDir ? baseDir.split('/') : [];
+  for (const seg of decoded.replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (parts.length > 1 || (parts.length === 1 && !/^[A-Za-z]:$/.test(parts[0]))) {
+        parts.pop();
+      }
+    } else {
+      parts.push(seg);
+    }
+  }
+  return parts.join(sep);
+}
+
+export function renderMarkdownHtml(raw: string, opts?: MarkdownRenderOptions): string {
   if (!raw) return '';
   const html = marked.parse(raw, { async: false }) as string;
-  return DOMPurify.sanitize(html, {
+  let processed = html;
+  if (typeof DOMParser !== 'undefined') {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    doc.querySelectorAll('a[href]').forEach((a) => {
+      const href = (a.getAttribute('href') || '').trim();
+      if (/^file:\/\//i.test(href)) {
+        const localPath = decodeFileUriToPath(href);
+        if (localPath) {
+          a.setAttribute('data-local-file', localPath);
+          a.setAttribute('href', opts?.resolveFileUrl ? opts.resolveFileUrl(localPath) : '#preview-file');
+          a.setAttribute('title', `在工作区预览：${localPath}`);
+        }
+      } else if (/^https?:\/\//i.test(href)) {
+        a.setAttribute('target', '_blank');
+        a.setAttribute('rel', 'noopener noreferrer');
+      }
+    });
+    if (opts?.baseFilePath && opts?.resolveFileUrl) {
+      doc.querySelectorAll('img[src]').forEach((img) => {
+        const src = (img.getAttribute('src') || '').trim();
+        if (!src || /^(?:https?:|data:|blob:|\/\/|\/|#)/i.test(src)) return;
+        const absPath = resolveRelativeFsPath(opts.baseFilePath!, src);
+        if (absPath) {
+          img.setAttribute('src', opts.resolveFileUrl!(absPath));
+        }
+      });
+    }
+    doc.body.querySelectorAll('table').forEach((table) => {
+      if (table.parentElement?.classList.contains('prose-table-wrap')) return;
+      const wrap = doc.createElement('div');
+      wrap.className = 'prose-table-wrap';
+      table.parentNode?.insertBefore(wrap, table);
+      wrap.appendChild(table);
+    });
+    doc.body.querySelectorAll('p').forEach((p) => {
+      const imgs = p.querySelectorAll('img');
+      if (imgs.length < 2) return;
+      let hasText = false;
+      Array.from(p.childNodes).forEach((node) => {
+        if (node.nodeType === 3) {
+          if ((node.textContent || '').trim()) hasText = true;
+        } else if (node.nodeType === 1) {
+          const el = node as HTMLElement;
+          const tag = el.tagName;
+          if (tag === 'IMG' || tag === 'BR') return;
+          if (tag === 'A') {
+            const clone = el.cloneNode(true) as HTMLElement;
+            clone.querySelectorAll('img').forEach((im) => im.remove());
+            if ((clone.textContent || '').trim()) hasText = true;
+            return;
+          }
+          if ((el.textContent || '').trim()) hasText = true;
+        }
+      });
+      if (hasText) return;
+      p.querySelectorAll('br').forEach((br) => br.remove());
+      p.classList.add('badge-strip');
+    });
+    processed = doc.body.innerHTML;
+  }
+  return DOMPurify.sanitize(processed, {
     USE_PROFILES: { html: true },
-    ADD_ATTR: ['target', 'rel'],
+    ADD_ATTR: ['target', 'rel', 'data-local-file'],
   });
 }
 
@@ -26,15 +166,6 @@ export function enhanceCodeBlocks(container: HTMLElement | null): void {
 
     const cls = Array.from(code.classList).find((c) => c.startsWith('language-'));
     const lang = cls ? cls.replace('language-', '') : '';
-    try {
-      if (lang && hljs.getLanguage(lang)) {
-        code.innerHTML = hljs.highlight(code.textContent || '', { language: lang }).value;
-      } else {
-        hljs.highlightElement(code as HTMLElement);
-      }
-    } catch {
-      // ignore highlight errors
-    }
 
     const wrap = document.createElement('div');
     wrap.className = 'code-block-wrap';
@@ -52,20 +183,31 @@ export function enhanceCodeBlocks(container: HTMLElement | null): void {
     btn.textContent = '复制';
     btn.addEventListener('click', () => {
       const text = code.textContent || '';
-      navigator.clipboard?.writeText(text).then(
-        () => {
-          btn.textContent = '已复制';
-          window.setTimeout(() => {
-            btn.textContent = '复制';
-          }, 1500);
-        },
-        () => {}
-      );
+      void copyTextToClipboard(text).then((ok) => {
+        if (!ok) return;
+        btn.textContent = '已复制';
+        window.setTimeout(() => {
+          btn.textContent = '复制';
+        }, 1500);
+      });
     });
 
     head.append(label, btn);
     pre.parentNode?.insertBefore(wrap, pre);
     wrap.append(head, pre);
+
+    void loadHljs().then((hljs) => {
+      if (!code.isConnected) return;
+      try {
+        if (lang && hljs.getLanguage(lang)) {
+          code.innerHTML = hljs.highlight(code.textContent || '', { language: lang }).value;
+        } else {
+          hljs.highlightElement(code as HTMLElement);
+        }
+      } catch {
+        // ignore highlight errors
+      }
+    });
   });
 }
 
