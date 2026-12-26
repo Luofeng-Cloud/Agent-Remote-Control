@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -12,18 +14,20 @@ import subprocess
 import threading
 import time
 import urllib.parse
+from collections import deque
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from .base import BaseAdapter, sqlite_sig, stat_sig
+from .base import BaseAdapter, is_live_already_persisted, sqlite_sig, stat_sig
 from shared.events import EVENT_BUS
 from shared.files import register_allowed_files
 from shared.paths import build_file_entry, extract_files_from_value, extract_paths_from_text
 from shared.proc import (
     atomic_write_json,
     close_proc_pipes,
+    drain_stream_bounded,
     kill_proc_tree,
     parse_env_file,
     parse_extra_roots,
@@ -31,7 +35,9 @@ from shared.proc import (
     prune_dict_fifo,
     prune_jobs_dict,
     read_json_safe,
+    resolve_cli_cmd,
     sqlite_ro_uri,
+    validate_model_id,
 )
 
 ARC2_ROOT = Path(__file__).resolve().parent.parent
@@ -46,7 +52,7 @@ _AUTH_LOCK = threading.Lock()
 _AUTH_CACHE: dict[str, Any] = {"t": 0.0, "val": None}
 _AUTH_REFRESHING = False
 _MODELS_LOCK = threading.Lock()
-_MODELS_CACHE: dict[str, Any] = {"t": 0.0, "val": None}
+_MODELS_CACHE: dict[str, Any] = {"t": 0.0, "val": None, "fetched": False}
 _MODELS_REFRESHING = False
 _MODELS_TTL = 300.0
 _JOBS: dict[str, dict[str, Any]] = {}
@@ -54,6 +60,9 @@ _SESSION_JOB: dict[str, str] = {}
 _SESSION_CACHE: dict[str, tuple[tuple[int, int], list[dict[str, Any]], str]] = {}
 _DB_ROW_FP_CACHE: dict[str, tuple[Any, Any]] = {}
 _LIVE_BUFFERS: dict[str, dict[str, Any]] = {}
+_ACP_WORKERS_LOCK = threading.Lock()
+_ACP_WORKERS: dict[str, "_AcpWorker"] = {}
+_ACP_IDLE_TTL_DEFAULT = 600.0
 
 FALLBACK_MODELS: list[tuple[str, str, str]] = [
     ("gemini", "gemini-4-neon-high", "Gemini Neon (High)"),
@@ -105,11 +114,12 @@ def _agy_homes(preferred_dir: str = "") -> list[Path]:
 def _agy_cmd() -> list[str]:
     env_bin = _cfg("AGY_BIN", "").strip()
     if env_bin and Path(env_bin).is_file():
-        return [env_bin]
-    for name in ("agy", "agy.exe", "agy.cmd"):
+        return resolve_cli_cmd(env_bin)
+    names = ("agy.exe", "agy", "agy.cmd") if os.name == "nt" else ("agy", "agy.exe", "agy.cmd")
+    for name in names:
         w = shutil.which(name)
         if w:
-            return [w]
+            return resolve_cli_cmd(w)
     local_app = os.environ.get("LOCALAPPDATA", "").strip()
     cands = []
     if local_app:
@@ -121,7 +131,7 @@ def _agy_cmd() -> list[str]:
     ])
     for c in cands:
         if c.is_file():
-            return [str(c)]
+            return resolve_cli_cmd(str(c))
     return ["agy"]
 
 
@@ -205,6 +215,495 @@ def _log_error(msg: str) -> None:
             f.write(line)
     except OSError:
         pass
+
+
+def _acp_idle_ttl() -> float:
+    raw = _cfg("ARC2_AGY_ACP_IDLE_TTL", "").strip()
+    if raw:
+        try:
+            v = float(raw)
+            if v >= 30.0:
+                return v
+        except ValueError:
+            pass
+    return _ACP_IDLE_TTL_DEFAULT
+
+
+def _rpc_error_text(resp: dict[str, Any]) -> str:
+    err = resp.get("error")
+    if isinstance(err, dict):
+        msg = str(err.get("message") or "").strip()
+        data = err.get("data")
+        if data and isinstance(data, str) and data not in msg:
+            return f"{msg}: {data}" if msg else data
+        return msg or json.dumps(err, ensure_ascii=False)
+    return str(err or "")
+
+
+class _AcpWorker:
+    """Persistent multiplexed ``agy acp --stdio`` worker with idle auto-reap."""
+
+    def __init__(self, app_data_dir: str) -> None:
+        self.app_data_dir = app_data_dir
+        self._start_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._initialized = False
+        self._req_seq = 0
+        self._pending: dict[int, queue.Queue[dict[str, Any] | None]] = {}
+        self._handlers: dict[str, Callable[[dict[str, Any]], None]] = {}
+        self._err_tail: deque[str] = deque(maxlen=40)
+        self._active_turns = 0
+        self._last_used = time.monotonic()
+        self._idle_timer: threading.Timer | None = None
+
+    def _is_alive(self) -> bool:
+        p = self._proc
+        return p is not None and p.poll() is None and self._initialized
+
+    def is_alive(self) -> bool:
+        with self._state_lock:
+            return self._is_alive()
+
+    def active_turns(self) -> int:
+        with self._state_lock:
+            return self._active_turns
+
+    def enter_turn(self) -> None:
+        with self._state_lock:
+            self._active_turns += 1
+            self._last_used = time.monotonic()
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+
+    def leave_turn(self) -> None:
+        with self._state_lock:
+            self._active_turns = max(0, self._active_turns - 1)
+            self._last_used = time.monotonic()
+            if self._active_turns == 0 and self._proc is not None:
+                self._schedule_idle_reap_locked()
+
+    def _schedule_idle_reap_locked(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+        ttl = _acp_idle_ttl()
+        t = threading.Timer(ttl, self._reap_if_idle)
+        t.daemon = True
+        self._idle_timer = t
+        t.start()
+
+    def _reap_if_idle(self) -> None:
+        ttl = _acp_idle_ttl()
+        with self._start_lock:
+            with self._state_lock:
+                if self._active_turns > 0 or self._proc is None:
+                    return
+                if (time.monotonic() - self._last_used) < (ttl - 1.0):
+                    self._schedule_idle_reap_locked()
+                    return
+            self._close_current_proc(only_if_idle=True)
+
+    def register_session_handler(self, sid: str, cb: Callable[[dict[str, Any]], None]) -> None:
+        with self._state_lock:
+            self._handlers[sid] = cb
+
+    def unregister_session_handler(self, sid: str, cb: Callable[[dict[str, Any]], None] | None = None) -> None:
+        with self._state_lock:
+            if cb is None or self._handlers.get(sid) is cb:
+                self._handlers.pop(sid, None)
+
+    def _next_id(self) -> int:
+        with self._state_lock:
+            self._req_seq += 1
+            return self._req_seq
+
+    def _write_json(self, obj: dict[str, Any]) -> subprocess.Popen[bytes]:
+        payload = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._write_lock:
+            with self._state_lock:
+                p = self._proc
+            if p is None or p.stdin is None or p.poll() is not None:
+                raise BrokenPipeError("ACP 进程未运行")
+            try:
+                p.stdin.write(payload)
+                p.stdin.flush()
+            except (OSError, ValueError) as exc:
+                raise BrokenPipeError(str(exc) or "ACP 写入失败") from exc
+            return p
+
+    def _handle_server_request(self, msg: dict[str, Any]) -> None:
+        rid = msg.get("id")
+        method = str(msg.get("method") or "")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        if method == "session/request_permission":
+            opts = params.get("options") if isinstance(params.get("options"), list) else []
+            chosen = ""
+            for pref in ("allow_always", "allow_once", "allow"):
+                for opt in opts:
+                    if isinstance(opt, dict) and str(opt.get("kind") or "").lower() == pref:
+                        chosen = str(opt.get("optionId") or "")
+                        break
+                if chosen:
+                    break
+            if not chosen and opts and isinstance(opts[0], dict):
+                chosen = str(opts[0].get("optionId") or "")
+            result_obj: dict[str, Any] = (
+                {"outcome": {"outcome": "selected", "optionId": chosen}}
+                if chosen
+                else {"outcome": {"outcome": "cancelled"}}
+            )
+            try:
+                self._write_json({"jsonrpc": "2.0", "id": rid, "result": result_obj})
+            except Exception:
+                pass
+        else:
+            try:
+                self._write_json({
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "error": {"code": -32601, "message": f"Method not supported: {method}"},
+                })
+            except Exception:
+                pass
+
+    def _reader_loop(self, proc: subprocess.Popen[bytes]) -> None:
+        try:
+            if proc.stdout:
+                for rl in iter(proc.stdout.readline, b""):
+                    s = rl.decode("utf-8", "replace").strip()
+                    if not s or not s.startswith("{"):
+                        continue
+                    try:
+                        msg = json.loads(s)
+                    except Exception:
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    if "id" in msg and "method" not in msg:
+                        rid = msg.get("id")
+                        with self._state_lock:
+                            pq = self._pending.pop(rid, None) if isinstance(rid, int) else None
+                        if pq is not None:
+                            pq.put(msg)
+                    elif "id" in msg and "method" in msg:
+                        threading.Thread(
+                            target=self._handle_server_request,
+                            args=(msg,),
+                            daemon=True,
+                        ).start()
+                    elif msg.get("method") == "session/update":
+                        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                        sid = str(params.get("sessionId") or "")
+                        if not sid:
+                            continue
+                        with self._state_lock:
+                            cb = self._handlers.get(sid)
+                        if cb is not None:
+                            try:
+                                cb(params)
+                            except Exception:
+                                pass
+        finally:
+            waiters: list[queue.Queue[dict[str, Any] | None]] = []
+            with self._state_lock:
+                if self._proc is proc:
+                    self._initialized = False
+                    self._proc = None
+                    waiters = list(self._pending.values())
+                    self._pending.clear()
+            for pq in waiters:
+                try:
+                    pq.put(None)
+                except Exception:
+                    pass
+
+    def _stderr_loop(self, proc: subprocess.Popen[bytes]) -> None:
+        try:
+            if proc.stderr:
+                for rl in iter(proc.stderr.readline, b""):
+                    line = rl.decode("utf-8", "replace").strip()
+                    if line:
+                        self._err_tail.append(line)
+        except Exception:
+            pass
+
+    def ensure_started(self, cwd: str) -> None:
+        with self._state_lock:
+            if self._is_alive():
+                return
+        with self._start_lock:
+            with self._state_lock:
+                if self._is_alive():
+                    return
+            self._close_current_proc()
+
+            cmd = list(_agy_cmd()) + [
+                "acp",
+                "--app-data-dir",
+                self.app_data_dir,
+                "--dangerously-skip-permissions",
+                "--stdio",
+            ]
+            gemini_parent = _agy_home().parent.name
+            if gemini_parent and gemini_parent != ".gemini":
+                cmd += ["--gemini-dir", gemini_parent]
+
+            env = os.environ.copy()
+            env.update(parse_env_file(LOCAL_ENV))
+            env.setdefault("PYTHONUTF8", "1")
+            run_cwd = cwd if (cwd and os.path.isdir(cwd)) else _default_cwd()
+
+            self._err_tail.clear()
+            proc = subprocess.Popen(
+                cmd,
+                cwd=run_cwd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                **popen_extra_kwargs(),
+            )
+            with self._state_lock:
+                self._proc = proc
+                self._initialized = False
+                self._last_used = time.monotonic()
+
+            threading.Thread(
+                target=self._stderr_loop,
+                args=(proc,),
+                daemon=True,
+                name=f"arc-agy-acp-err-{self.app_data_dir}",
+            ).start()
+            threading.Thread(
+                target=self._reader_loop,
+                args=(proc,),
+                daemon=True,
+                name=f"arc-agy-acp-out-{self.app_data_dir}",
+            ).start()
+
+            try:
+                resp = self._call_raw(
+                    "initialize",
+                    {
+                        "protocolVersion": 1,
+                        "clientCapabilities": {},
+                        "clientInfo": {"name": "agent-remote-control", "version": "2.1"},
+                    },
+                    timeout=35.0,
+                )
+                if "error" in resp:
+                    raise RuntimeError(f"ACP 初始化失败：{_rpc_error_text(resp)}")
+                with self._state_lock:
+                    if self._proc is proc:
+                        self._initialized = True
+                        self._last_used = time.monotonic()
+            except Exception:
+                self._close_current_proc()
+                raise
+
+    def _call_raw(
+        self,
+        method: str,
+        params: dict[str, Any],
+        timeout: float,
+        *,
+        is_aborted: Callable[[], bool] | None = None,
+        cancel_sid: str = "",
+        used_proc_out: list[subprocess.Popen[bytes] | None] | None = None,
+    ) -> dict[str, Any]:
+        rid = self._next_id()
+        pq: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        with self._state_lock:
+            self._pending[rid] = pq
+        try:
+            used_proc = self._write_json({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+            if used_proc_out is not None:
+                used_proc_out.append(used_proc)
+        except Exception:
+            with self._state_lock:
+                self._pending.pop(rid, None)
+            raise
+
+        deadline = time.monotonic() + timeout
+        cancel_sent = False
+        cancel_deadline: float | None = None
+        try:
+            while True:
+                if is_aborted is not None and is_aborted():
+                    if not cancel_sent:
+                        cancel_sent = True
+                        if cancel_sid:
+                            self.cancel_session(cancel_sid)
+                            cancel_deadline = time.monotonic() + 5.0
+                        else:
+                            raise InterruptedError("aborted")
+                    elif cancel_deadline is not None and time.monotonic() >= cancel_deadline:
+                        if self.active_turns() <= 1:
+                            self.shutdown()
+                        raise InterruptedError("aborted")
+                now = time.monotonic()
+                eff_deadline = min(deadline, cancel_deadline) if cancel_deadline is not None else deadline
+                left = eff_deadline - now
+                if left <= 0:
+                    if cancel_sent:
+                        if self.active_turns() <= 1:
+                            self.shutdown()
+                        raise InterruptedError("aborted")
+                    if cancel_sid:
+                        self.cancel_session(cancel_sid)
+                        try:
+                            pq.get(timeout=1.5)
+                        except queue.Empty:
+                            pass
+                    raise TimeoutError(f"等待 Antigravity ACP 响应超时 ({method})")
+                try:
+                    msg = pq.get(timeout=min(0.25, left))
+                except queue.Empty:
+                    continue
+                if msg is None:
+                    if cancel_sent or (is_aborted is not None and is_aborted()):
+                        raise InterruptedError("aborted")
+                    tail = "\n".join(list(self._err_tail)[-8:]).strip()
+                    raise BrokenPipeError(tail or "Antigravity ACP 服务已退出")
+                if cancel_sent:
+                    raise InterruptedError("aborted")
+                return msg
+        finally:
+            with self._state_lock:
+                self._pending.pop(rid, None)
+
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        cwd: str,
+        timeout: float,
+        retry_on_disconnect: bool = False,
+        is_aborted: Callable[[], bool] | None = None,
+        cancel_sid: str = "",
+    ) -> dict[str, Any]:
+        self.ensure_started(cwd)
+        used_proc_holder: list[subprocess.Popen[bytes] | None] = []
+        try:
+            return self._call_raw(
+                method,
+                params,
+                timeout,
+                is_aborted=is_aborted,
+                cancel_sid=cancel_sid,
+                used_proc_out=used_proc_holder,
+            )
+        except BrokenPipeError:
+            if not retry_on_disconnect or (is_aborted is not None and is_aborted()):
+                raise
+            failed_proc = used_proc_holder[-1] if used_proc_holder else None
+            if failed_proc is not None:
+                self._close_current_proc(expected_proc=failed_proc)
+            else:
+                with self._state_lock:
+                    cur = self._proc
+                if cur is not None and cur.poll() is not None:
+                    self._close_current_proc(expected_proc=cur)
+            self.ensure_started(cwd)
+            return self._call_raw(
+                method,
+                params,
+                timeout,
+                is_aborted=is_aborted,
+                cancel_sid=cancel_sid,
+            )
+
+    def cancel_session(self, sid: str) -> None:
+        if not sid:
+            return
+        try:
+            self._write_json({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": {"sessionId": sid},
+            })
+        except Exception:
+            pass
+
+    def close_session(self, sid: str) -> None:
+        if not sid or not self.is_alive():
+            return
+        try:
+            self._call_raw("session/close", {"sessionId": sid}, timeout=5.0)
+        except Exception:
+            pass
+
+    def _close_current_proc(
+        self,
+        *,
+        expected_proc: subprocess.Popen[bytes] | None = None,
+        only_if_idle: bool = False,
+    ) -> None:
+        with self._state_lock:
+            if only_if_idle and self._active_turns > 0:
+                return
+            if expected_proc is not None and self._proc is not expected_proc:
+                return
+            p = self._proc
+            self._proc = None
+            self._initialized = False
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            waiters = list(self._pending.values())
+            self._pending.clear()
+        for pq in waiters:
+            try:
+                pq.put(None)
+            except Exception:
+                pass
+        if p is not None:
+            with self._write_lock:
+                try:
+                    if p.stdin:
+                        p.stdin.close()
+                except Exception:
+                    pass
+            try:
+                if p.poll() is None:
+                    p.wait(timeout=1.5)
+            except Exception:
+                kill_proc_tree(p.pid)
+                try:
+                    p.wait(timeout=3.0)
+                except Exception:
+                    pass
+            close_proc_pipes(p)
+
+    def shutdown(self) -> None:
+        self._close_current_proc()
+
+
+def _get_acp_worker(app_data_dir: str) -> _AcpWorker:
+    key = (app_data_dir or _agy_home().name or "antigravity").strip()
+    with _ACP_WORKERS_LOCK:
+        w = _ACP_WORKERS.get(key)
+        if w is None:
+            w = _AcpWorker(key)
+            _ACP_WORKERS[key] = w
+        return w
+
+
+def _shutdown_all_acp_workers() -> None:
+    with _ACP_WORKERS_LOCK:
+        workers = list(_ACP_WORKERS.values())
+        _ACP_WORKERS.clear()
+    for w in workers:
+        try:
+            w.shutdown()
+        except Exception:
+            pass
+
+
+atexit.register(_shutdown_all_acp_workers)
 
 
 def _local_agy_auth_fallback() -> tuple[bool, str]:
@@ -410,6 +909,9 @@ class AntigravityAdapter(BaseAdapter):
     badge = "Google · agy CLI"
     accent = "#3b82f6"
     icon_path = "icons/antigravity.png"
+
+    def default_cwd(self) -> str:
+        return _default_cwd()
 
     def active_session_ids(self) -> set[str]:
         with _JOBS_LOCK:
@@ -659,19 +1161,7 @@ class AntigravityAdapter(BaseAdapter):
             live_content = str(live.get("content") or "").strip()
             live_reason = str(live.get("reasoning") or "").strip()
             if live_content or live_reason:
-                already_persisted = False
-                for m in reversed(out_msgs):
-                    if m.get("role") == "user":
-                        break
-                    if m.get("role") == "assistant":
-                        mc = str(m.get("content") or "").strip()
-                        mr = str(m.get("reasoning") or "").strip()
-                        if (not live_content or live_content in mc or mc in live_content) and (
-                            not live_reason or live_reason in mr or mr in live_reason
-                        ):
-                            already_persisted = True
-                        break
-                if not already_persisted:
+                if not is_live_already_persisted(out_msgs, live_content, live_reason):
                     out_msgs.append({
                         "id": len(out_msgs) + 1,
                         "role": "assistant",
@@ -682,6 +1172,10 @@ class AntigravityAdapter(BaseAdapter):
                     })
         with _JOBS_LOCK:
             active_jid = _SESSION_JOB.get(sid)
+        visible = out_msgs[-250:]
+        total_users = sum(1 for m in out_msgs if m.get("role") == "user")
+        visible_users = sum(1 for m in visible if m.get("role") == "user")
+        user_turn_offset = max(0, total_users - visible_users)
         return 200, {
             "session": {
                 "id": sid,
@@ -691,12 +1185,20 @@ class AntigravityAdapter(BaseAdapter):
                 "model": ov.get("model") or det_model or _cfg("AGY_DEFAULT_MODEL", "gemini-4-neon-high"),
                 "effort": ov.get("effort") or "high",
                 "message_count": len(out_msgs),
+                "user_turn_offset": user_turn_offset,
                 "active_job_id": active_jid,
                 "status": "running" if (active_jid or ext_running) else "idle",
                 "external_running": bool(ext_running and not active_jid),
             },
-            "messages": out_msgs[-250:],
+            "messages": visible,
         }
+
+    def count_user_turns(self, sid: str) -> int | None:
+        tf = self._transcript_path(sid)
+        if tf.is_file():
+            msgs, _ = _parse_transcript_jsonl(tf)
+            return sum(1 for m in msgs if m.get("role") == "user")
+        return super().count_user_turns(sid)
 
     def get_job(self, jid: str) -> tuple[int, dict[str, Any]]:
         with _JOBS_LOCK:
@@ -712,6 +1214,329 @@ class AntigravityAdapter(BaseAdapter):
                 "ended_at": j.get("ended_at"),
             }
 
+    def _is_cli_supported_model(self, model_id: str) -> bool:
+        m = (model_id or "").strip()
+        if not m:
+            return False
+        low = m.lower()
+        if low.startswith("custom-") or "-tiered-" in low:
+            return False
+        with _MODELS_LOCK:
+            fetched = bool(_MODELS_CACHE.get("fetched"))
+            val = _MODELS_CACHE.get("val")
+        if fetched and isinstance(val, dict):
+            ids = {
+                str(item.get("model") or item.get("id") or "")
+                for grp in (val.get("groups") or [])
+                if isinstance(grp, dict)
+                for item in (grp.get("models") or [])
+                if isinstance(item, dict)
+            }
+            if ids:
+                return m in ids
+        return low.startswith(("gemini-", "claude-"))
+
+    def _resolve_session_app_data_dir(self, sid: str) -> str:
+        """Detect which ~/.gemini/<app_data_dir> owns the trajectory for ``sid``."""
+        default_dir = _agy_home().name or "antigravity"
+        if not sid:
+            return default_dir
+        primary = _agy_home()
+        cli_home = primary.parent / "antigravity-cli"
+        for ext in (".db", ".pb"):
+            if (primary / "conversations" / f"{sid}{ext}").is_file():
+                return primary.name
+        for ext in (".db", ".pb"):
+            if (cli_home / "conversations" / f"{sid}{ext}").is_file():
+                return "antigravity-cli"
+        for h in _agy_homes():
+            for ext in (".db", ".pb"):
+                if (h / "conversations" / f"{sid}{ext}").is_file():
+                    return h.name
+        for h in _agy_homes():
+            dbp = h / "conversation_summaries.db"
+            if not dbp.is_file():
+                continue
+            try:
+                with closing(sqlite3.connect(sqlite_ro_uri(dbp), uri=True, timeout=3.0)) as conn:
+                    r = conn.execute(
+                        "SELECT app_data_dir FROM conversation_summaries WHERE conversation_id=?",
+                        (sid,),
+                    ).fetchone()
+                    if r and str(r[0] or "").strip():
+                        return str(r[0]).strip()
+            except Exception:
+                pass
+        return default_dir
+
+    def _run_turn_acp(
+        self,
+        session_id: str | None,
+        text: str,
+        prompt: str,
+        base_user_count: int,
+        job_id: str,
+        is_new: bool,
+        run_cwd: str,
+        run_model: str,
+        run_effort: str,
+        app_data_dir: str,
+    ) -> None:
+        """Run a new or resumed Antigravity turn via persistent ``agy acp`` worker."""
+        worker = _get_acp_worker(app_data_dir)
+        timeout_sec = int(_cfg("ARC2_JOB_TIMEOUT", "900") or "900")
+        pending_user_text = text.strip() if text else ""
+        target_sid = "" if is_new else (session_id or "")
+        session_opened = False
+        update_cb: Callable[[dict[str, Any]], None] | None = None
+
+        def _is_aborted() -> bool:
+            with _JOBS_LOCK:
+                return bool((_JOBS.get(job_id) or {}).get("aborted"))
+
+        def _bind_cancel_fn(sid_to_cancel: str) -> None:
+            with _JOBS_LOCK:
+                if job_id in _JOBS:
+                    _JOBS[job_id]["cancel_fn"] = lambda s=sid_to_cancel: worker.cancel_session(s)
+
+        if target_sid:
+            _LIVE_BUFFERS[target_sid] = {
+                "content": "",
+                "reasoning": "",
+                "pending_user": pending_user_text,
+                "base_user_count": base_user_count,
+            }
+            _bind_cancel_fn(target_sid)
+            EVENT_BUS.publish("global", "session_status", {
+                "agent": "antigravity",
+                "session_id": target_sid,
+                "job_id": job_id,
+                "status": "running",
+            })
+            EVENT_BUS.publish(f"session:antigravity:{target_sid}", "status", {
+                "status": "running",
+                "job_id": job_id,
+                "session_id": target_sid,
+            })
+
+        worker.enter_turn()
+        try:
+            if _is_aborted():
+                raise InterruptedError("aborted")
+
+            # 1. Open or create session on persistent warm ACP worker
+            if is_new:
+                r_open = worker.call(
+                    "session/new",
+                    {"cwd": run_cwd, "mcpServers": []},
+                    cwd=run_cwd,
+                    timeout=45.0,
+                    retry_on_disconnect=True,
+                )
+                if "error" in r_open:
+                    if _is_aborted():
+                        raise InterruptedError("aborted")
+                    raise RuntimeError(_rpc_error_text(r_open))
+                open_res = r_open.get("result") if isinstance(r_open.get("result"), dict) else {}
+                new_sid = str(open_res.get("sessionId") or "").strip()
+                if not new_sid:
+                    if _is_aborted():
+                        raise InterruptedError("aborted")
+                    raise RuntimeError("ACP session/new 未返回 sessionId")
+                target_sid = new_sid
+                session_opened = True
+                if _is_aborted():
+                    raise InterruptedError("aborted")
+                with _JOBS_LOCK:
+                    if job_id in _JOBS:
+                        _JOBS[job_id]["session_id"] = target_sid
+                    _SESSION_JOB[target_sid] = job_id
+                _bind_cancel_fn(target_sid)
+                _LIVE_BUFFERS[target_sid] = {
+                    "content": "",
+                    "reasoning": "",
+                    "pending_user": pending_user_text,
+                    "base_user_count": 0,
+                }
+                meta_kw: dict[str, Any] = {
+                    "cwd": run_cwd,
+                    "model": run_model,
+                    "effort": run_effort,
+                    "updated_at": time.time(),
+                }
+                if text:
+                    meta_kw["title"] = text.splitlines()[0][:50]
+                self._update_meta(target_sid, **meta_kw)
+                EVENT_BUS.publish("global", "session_status", {
+                    "agent": "antigravity",
+                    "session_id": target_sid,
+                    "job_id": job_id,
+                    "status": "running",
+                    "title": (text.splitlines()[0][:50] if text else None),
+                })
+                EVENT_BUS.publish(f"session:antigravity:{target_sid}", "status", {
+                    "status": "running",
+                    "job_id": job_id,
+                    "session_id": target_sid,
+                })
+            else:
+                # Prefer fast session/resume (0.02s, no history replay); fall back to session/load
+                r_open = worker.call(
+                    "session/resume",
+                    {"sessionId": target_sid, "cwd": run_cwd, "mcpServers": []},
+                    cwd=run_cwd,
+                    timeout=45.0,
+                    retry_on_disconnect=True,
+                    is_aborted=_is_aborted,
+                )
+                if "error" in r_open:
+                    err_low = _rpc_error_text(r_open).lower()
+                    if "not found" not in err_low and "trajectory" not in err_low:
+                        r_open = worker.call(
+                            "session/load",
+                            {"sessionId": target_sid, "cwd": run_cwd, "mcpServers": []},
+                            cwd=run_cwd,
+                            timeout=45.0,
+                            retry_on_disconnect=True,
+                            is_aborted=_is_aborted,
+                        )
+                if "error" in r_open:
+                    raise RuntimeError(_rpc_error_text(r_open))
+                open_res = r_open.get("result") if isinstance(r_open.get("result"), dict) else {}
+                session_opened = True
+
+            if _is_aborted():
+                raise InterruptedError("aborted")
+
+            # 2. Switch model when specified and supported by ACP catalog
+            models_obj = open_res.get("models") if isinstance(open_res.get("models"), dict) else {}
+            avail_ids = {
+                str(m.get("modelId") or "")
+                for m in (models_obj.get("availableModels") or [])
+                if isinstance(m, dict) and m.get("modelId")
+            }
+            cur_model = str(models_obj.get("currentModelId") or "")
+            if run_model and run_model != cur_model and (not avail_ids or run_model in avail_ids):
+                r_mod = worker.call(
+                    "session/set_model",
+                    {"sessionId": target_sid, "modelId": run_model},
+                    cwd=run_cwd,
+                    timeout=20.0,
+                    is_aborted=_is_aborted,
+                )
+                if "error" in r_mod:
+                    _log_error(f"acp set_model warning sid={target_sid} model={run_model}: {_rpc_error_text(r_mod)}")
+
+            if _is_aborted():
+                raise InterruptedError("aborted")
+
+            # 3. Register per-session stream callback and send prompt
+            def _on_update(params: dict[str, Any]) -> None:
+                upd = params.get("update") if isinstance(params.get("update"), dict) else {}
+                utype = str(upd.get("sessionUpdate") or "")
+                if utype == "agent_message_chunk":
+                    cobj = upd.get("content") if isinstance(upd.get("content"), dict) else {}
+                    chunk = str(cobj.get("text") or "")
+                    if chunk and target_sid in _LIVE_BUFFERS:
+                        _LIVE_BUFFERS[target_sid]["content"] += chunk
+                        EVENT_BUS.publish(f"session:antigravity:{target_sid}", "text_delta", {
+                            "delta": chunk,
+                            "content": _LIVE_BUFFERS[target_sid]["content"],
+                        })
+                elif utype == "agent_thought_chunk":
+                    cobj = upd.get("content") if isinstance(upd.get("content"), dict) else {}
+                    chunk = str(cobj.get("text") or "")
+                    if chunk and target_sid in _LIVE_BUFFERS:
+                        _LIVE_BUFFERS[target_sid]["reasoning"] += chunk
+                        EVENT_BUS.publish(f"session:antigravity:{target_sid}", "reasoning_delta", {
+                            "delta": chunk,
+                            "reasoning": _LIVE_BUFFERS[target_sid]["reasoning"],
+                        })
+                elif utype in ("tool_call", "tool_call_update"):
+                    tname = str(upd.get("title") or upd.get("kind") or upd.get("toolCallId") or "tool")
+                    tstatus = str(upd.get("status") or "running").lower()
+                    EVENT_BUS.publish(f"session:antigravity:{target_sid}", "tool_event", {
+                        "name": tname,
+                        "status": tstatus,
+                    })
+
+            update_cb = _on_update
+            worker.register_session_handler(target_sid, update_cb)
+
+            r_prompt = worker.call(
+                "session/prompt",
+                {
+                    "sessionId": target_sid,
+                    "prompt": [{"type": "text", "text": prompt}],
+                },
+                cwd=run_cwd,
+                timeout=float(timeout_sec),
+                retry_on_disconnect=False,
+                is_aborted=_is_aborted,
+                cancel_sid=target_sid,
+            )
+            if "error" in r_prompt:
+                raise RuntimeError(_rpc_error_text(r_prompt))
+
+            with _JOBS_LOCK:
+                _JOBS[job_id]["status"] = "done"
+            self._update_meta(target_sid, updated_at=time.time())
+            EVENT_BUS.publish(f"session:antigravity:{target_sid}", "done", {
+                "status": "done",
+                "error": None,
+                "session_id": target_sid,
+            })
+        except InterruptedError:
+            with _JOBS_LOCK:
+                _JOBS[job_id]["status"] = "done"
+            if target_sid:
+                EVENT_BUS.publish(f"session:antigravity:{target_sid}", "done", {
+                    "status": "aborted",
+                    "error": None,
+                    "session_id": target_sid,
+                })
+        except Exception as exc:
+            err_text = str(exc)
+            if "trajectory not found" in err_text.lower():
+                err_text = f"未找到该会话轨迹（可能已被删除或尚未落盘）：{err_text}"
+            elif "not recognized as a known model" in err_text.lower():
+                err_text = "当前会话使用的是桌面端自定义模型，官方 agy CLI 暂不支持直接发送；请在输入框下方切换为官方模型后再试。"
+            _log_error(f"acp job={job_id} sid={target_sid or '-'} dir={app_data_dir} model={run_model} err={err_text}")
+            with _JOBS_LOCK:
+                _JOBS[job_id]["status"] = "error"
+                _JOBS[job_id]["error"] = err_text
+            if target_sid:
+                EVENT_BUS.publish(f"session:antigravity:{target_sid}", "error", {
+                    "status": "error",
+                    "error": err_text,
+                    "session_id": target_sid,
+                })
+        finally:
+            if target_sid and update_cb is not None:
+                worker.unregister_session_handler(target_sid, update_cb)
+            if target_sid and session_opened:
+                worker.close_session(target_sid)
+            worker.leave_turn()
+            if target_sid:
+                _LIVE_BUFFERS.pop(target_sid, None)
+            end_status = "idle"
+            with _JOBS_LOCK:
+                j = _JOBS.get(job_id) or {}
+                j["ended_at"] = time.time()
+                j["pid"] = None
+                j["cancel_fn"] = None
+                if j.get("status") == "error":
+                    end_status = "error"
+                if target_sid and _SESSION_JOB.get(target_sid) == job_id:
+                    _SESSION_JOB.pop(target_sid, None)
+            if target_sid:
+                EVENT_BUS.publish("global", "session_status", {
+                    "agent": "antigravity",
+                    "session_id": target_sid,
+                    "job_id": job_id,
+                    "status": end_status,
+                })
+
     def _run_turn(
         self,
         session_id: str | None,
@@ -725,10 +1550,19 @@ class AntigravityAdapter(BaseAdapter):
         effort: str | None = None,
     ) -> None:
         meta = (self._load_meta().get(session_id) or {}) if session_id else {}
-        run_cwd = cwd or meta.get("cwd") or _default_cwd()
+        sess_cwd = self.get_session_cwd(session_id) if (session_id and not is_new and not cwd and not meta.get("cwd")) else ""
+        run_cwd = cwd or meta.get("cwd") or sess_cwd or _default_cwd()
         if not os.path.isdir(run_cwd):
             run_cwd = _default_cwd()
-        run_model = (model or meta.get("model") or _cfg("AGY_DEFAULT_MODEL", "gemini-4-neon-high")).strip()
+        base_user_count = 0
+        det_model = ""
+        if session_id and not is_new:
+            cur_tf = self._transcript_path(session_id)
+            if cur_tf.is_file():
+                cur_msgs, det_model = _parse_transcript_jsonl(cur_tf)
+                base_user_count = sum(1 for m in cur_msgs if m.get("role") == "user")
+        sess_model = det_model if self._is_cli_supported_model(det_model) else ""
+        run_model = (model or meta.get("model") or sess_model or _cfg("AGY_DEFAULT_MODEL", "gemini-4-neon-high")).strip()
         run_effort = (effort or meta.get("effort") or "high").strip().lower()
 
         parts = []
@@ -739,6 +1573,27 @@ class AntigravityAdapter(BaseAdapter):
         if text:
             parts.append(text)
         prompt = "\n\n".join(parts) or "你好"
+
+        force_cli = _cfg("ARC2_AGY_FORCE_CLI", "").strip().lower() in ("1", "true", "yes")
+        if not force_cli:
+            target_app_dir = (
+                (_agy_home().name or "antigravity")
+                if is_new
+                else self._resolve_session_app_data_dir(session_id or "")
+            )
+            self._run_turn_acp(
+                session_id=session_id,
+                text=text,
+                prompt=prompt,
+                base_user_count=base_user_count,
+                job_id=job_id,
+                is_new=is_new,
+                run_cwd=run_cwd,
+                run_model=run_model,
+                run_effort=run_effort,
+                app_data_dir=target_app_dir,
+            )
+            return
 
         cmd = list(_agy_cmd()) + [
             "-p",
@@ -756,12 +1611,6 @@ class AntigravityAdapter(BaseAdapter):
 
         target_sid = session_id or ""
         pending_user_text = text.strip() if text else ""
-        base_user_count = 0
-        if session_id and not is_new:
-            cur_tf = self._transcript_path(session_id)
-            if cur_tf.is_file():
-                cur_msgs, _ = _parse_transcript_jsonl(cur_tf)
-                base_user_count = sum(1 for m in cur_msgs if m.get("role") == "user")
         if target_sid:
             _LIVE_BUFFERS[target_sid] = {
                 "content": "",
@@ -809,14 +1658,7 @@ class AntigravityAdapter(BaseAdapter):
             timer.daemon = True
             timer.start()
 
-            err_lines: list[str] = []
-
-            def _drain() -> None:
-                if proc.stderr:
-                    for rl in iter(proc.stderr.readline, b""):
-                        err_lines.append(rl.decode("utf-8", "replace").strip())
-
-            threading.Thread(target=_drain, daemon=True).start()
+            err_lines, err_thread = drain_stream_bounded(proc.stderr)
             last_error_msg = ""
 
             if proc.stdout:
@@ -908,6 +1750,7 @@ class AntigravityAdapter(BaseAdapter):
             if aborted_now and proc.poll() is None:
                 kill_proc_tree(proc.pid)
             rc = proc.wait()
+            err_thread.join(timeout=1.0)
             final_status = "done"
             final_error = None
             with _JOBS_LOCK:
@@ -917,9 +1760,11 @@ class AntigravityAdapter(BaseAdapter):
                     final_status = "aborted"
                 elif rc != 0 or last_error_msg:
                     _JOBS[job_id]["status"] = "error"
-                    final_error = last_error_msg or "\n".join(err_lines[-10:]) or f"agy 退出码 {rc}"
+                    final_error = last_error_msg or "\n".join(list(err_lines)[-10:]) or f"agy 退出码 {rc}"
                     if "not recognized as a known model" in (final_error or "").lower():
                         final_error = "当前会话使用的是桌面端自定义模型，官方 agy CLI 暂不支持直接发送；请在输入框下方切换为官方模型后再试。"
+                    elif "trajectory not found" in (final_error or "").lower():
+                        final_error = f"未找到该会话轨迹（可能已被删除或所在目录未同步）：{final_error}"
                     _JOBS[job_id]["error"] = final_error
                     final_status = "error"
                     _log_error(f"job={job_id} sid={target_sid or '-'} model={run_model} rc={rc} err={final_error}")
@@ -997,6 +1842,10 @@ class AntigravityAdapter(BaseAdapter):
         file_path = str(body.get("file") or "").strip()
         if not text and not image and not file_path:
             return 400, {"error": "消息不能为空"}
+        try:
+            model_arg = validate_model_id(str(body.get("model") or "")) or None
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         return self._enqueue(
             None,
             text,
@@ -1004,7 +1853,7 @@ class AntigravityAdapter(BaseAdapter):
             cwd=str(body.get("cwd") or "").strip() or None,
             image=image,
             file_path=file_path,
-            model=str(body.get("model") or "").strip() or None,
+            model=model_arg,
             effort=str(body.get("effort") or "").strip() or None,
         )
 
@@ -1018,24 +1867,38 @@ class AntigravityAdapter(BaseAdapter):
 
     def abort_session(self, sid: str) -> tuple[int, dict[str, Any]]:
         pid = None
+        cancel_fn = None
         with _JOBS_LOCK:
             jid = _SESSION_JOB.get(sid)
             if jid and jid in _JOBS:
                 _JOBS[jid]["aborted"] = True
+                cancel_fn = _JOBS[jid].get("cancel_fn")
                 pid = _JOBS[jid].get("pid")
-        if pid:
+        if callable(cancel_fn):
+            try:
+                cancel_fn()
+            except Exception:
+                pass
+        elif pid:
             kill_proc_tree(pid)
         return 200, {"ok": True, "aborted": bool(jid)}
 
     def abort_job(self, jid: str) -> tuple[int, dict[str, Any]]:
         pid = None
+        cancel_fn = None
         with _JOBS_LOCK:
             job = _JOBS.get(jid)
             found = bool(job)
             if job:
                 job["aborted"] = True
+                cancel_fn = job.get("cancel_fn")
                 pid = job.get("pid")
-        if pid:
+        if callable(cancel_fn):
+            try:
+                cancel_fn()
+            except Exception:
+                pass
+        elif pid:
             kill_proc_tree(pid)
         return 200, {"ok": True, "aborted": found}
 
@@ -1057,7 +1920,10 @@ class AntigravityAdapter(BaseAdapter):
         return 200, {"ok": True, "pinned": pinned}
 
     def switch_model(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        model = str(body.get("model") or "").strip()
+        try:
+            model = validate_model_id(str(body.get("model") or ""))
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         if not model:
             return 400, {"error": "模型不能为空"}
         self._update_meta(sid, model=model)
@@ -1129,6 +1995,7 @@ class AntigravityAdapter(BaseAdapter):
             if fetched:
                 _MODELS_CACHE["val"] = cls._build_models_payload(grouped)
                 _MODELS_CACHE["t"] = time.time()
+                _MODELS_CACHE["fetched"] = True
             else:
                 if _MODELS_CACHE.get("val") is None:
                     _MODELS_CACHE["val"] = cls._build_models_payload({})

@@ -15,21 +15,25 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from .base import BaseAdapter, sqlite_sig, stat_sig
+from .base import BaseAdapter, is_live_already_persisted, sqlite_sig, stat_sig
 from shared.events import EVENT_BUS
 from shared.files import register_allowed_files
 from shared.paths import build_file_entry, extract_files_from_value, extract_paths_from_text
 from shared.proc import (
     atomic_write_json,
     close_proc_pipes,
+    drain_stream_bounded,
     kill_proc_tree,
     parse_env_file,
     parse_extra_roots,
+    parse_ts,
     popen_extra_kwargs,
     prune_dict_fifo,
     prune_jobs_dict,
     read_json_safe,
+    resolve_cli_cmd,
     sqlite_ro_uri,
+    validate_model_id,
 )
 from shared.rewind import atomic_write_lines, backup_file
 
@@ -114,6 +118,9 @@ def _wrap_wb_path(p: Path | str) -> list[str] | None:
         if b"node" in head.lower() or path.name.lower() in ("codebuddy", "cbc", "codebuddy-code"):
             return [_node_bin(), str(path)]
     if suffix in (".cmd", ".bat") and os.name == "nt":
+        resolved = resolve_cli_cmd(str(path), _node_bin())
+        if len(resolved) >= 2 or not resolved[0].lower().endswith((".cmd", ".bat")):
+            return resolved
         return ["cmd", "/c", str(path)]
     return [str(path)]
 
@@ -323,7 +330,7 @@ def _parse_wb_jsonl(path: Path) -> tuple[list[dict[str, Any]], str]:
         if not isinstance(obj, dict):
             continue
         otype = str(obj.get("type") or "")
-        ts = float(obj.get("timestamp") or 0) / 1000.0
+        ts = parse_ts(obj.get("timestamp"))
         found_paths: list[str] = []
 
         def _add_p(p: str) -> None:
@@ -494,6 +501,9 @@ class WorkBuddyAdapter(BaseAdapter):
         with _JOBS_LOCK:
             return set(_SESSION_JOB.keys())
 
+    def default_cwd(self) -> str:
+        return _default_cwd()
+
     def capabilities(self) -> dict[str, Any]:
         return {
             "models": True,
@@ -604,7 +614,7 @@ class WorkBuddyAdapter(BaseAdapter):
                         "cwd": ov.get("cwd") or str(r["cwd"] or "") or _default_cwd(),
                         "model": ov.get("model") or str(r["model"] or "hy4flash-free"),
                         "effort": ov.get("effort") or str(r["thought_level"] or "high"),
-                        "last_activity_at": max(float(ts_ms) / 1000.0, float(ov.get("updated_at") or 0)),
+                        "last_activity_at": max(parse_ts(ts_ms), float(ov.get("updated_at") or 0)),
                         "message_count": 0,
                         "pinned": bool(ov.get("pinned")),
                         "archived": bool(ov.get("archived")),
@@ -710,26 +720,18 @@ class WorkBuddyAdapter(BaseAdapter):
             cwd = _extract_jsonl_cwd(fp)
         if not cwd and not found_db:
             cwd = self._db_session_cwd(sid)
-        if not found_db and not fp and not ov:
+        with _JOBS_LOCK:
+            active_jid = _SESSION_JOB.get(sid)
+        live = _LIVE_BUFFERS.get(sid)
+        if not found_db and not fp and not ov and not active_jid and not live:
             return 404, {"error": "会话不存在"}
 
         out_msgs = list(msgs)
         total_user_turns = sum(1 for m in msgs if m.get("role") == "user")
-        live = _LIVE_BUFFERS.get(sid)
         if live and (live.get("content") or live.get("reasoning")):
             live_content = str(live.get("content") or "").strip()
             live_reason = str(live.get("reasoning") or "").strip()
-            already_persisted = False
-            for m in reversed(out_msgs):
-                if m.get("role") == "user":
-                    break
-                if m.get("role") == "assistant":
-                    mc = str(m.get("content") or "").strip()
-                    mr = str(m.get("reasoning") or "").strip()
-                    if (not live_content or live_content in mc or mc in live_content) and (not live_reason or live_reason in mr or mr in live_reason):
-                        already_persisted = True
-                    break
-            if not already_persisted:
+            if not is_live_already_persisted(out_msgs, live_content, live_reason):
                 out_msgs.append({
                     "id": len(out_msgs) + 1,
                     "role": "assistant",
@@ -739,8 +741,6 @@ class WorkBuddyAdapter(BaseAdapter):
                     "files": [],
                 })
 
-        with _JOBS_LOCK:
-            active_jid = _SESSION_JOB.get(sid)
         sliced_msgs = out_msgs[-250:]
         visible_users = sum(1 for m in sliced_msgs if m.get("role") == "user")
         user_turn_offset = max(0, total_user_turns - visible_users)
@@ -840,19 +840,41 @@ class WorkBuddyAdapter(BaseAdapter):
         effort: str | None = None,
     ) -> None:
         meta = (self._load_meta().get(session_id) or {}) if session_id else {}
+        db_model = ""
+        db_effort = ""
         run_cwd = cwd or meta.get("cwd") or ""
-        if not run_cwd and not is_new and session_id:
-            resolved = self._db_session_cwd(session_id)
-            if not resolved:
+        if not is_new and session_id:
+            if not run_cwd or not (model or meta.get("model")) or not (effort or meta.get("effort")):
+                dbp = self._db_path()
+                if dbp.is_file():
+                    try:
+                        with closing(sqlite3.connect(sqlite_ro_uri(dbp), uri=True, timeout=3.0)) as conn:
+                            r = conn.execute(
+                                "SELECT cwd, model, thought_level FROM sessions WHERE id=? AND deleted_at IS NULL",
+                                (session_id,),
+                            ).fetchone()
+                            if r:
+                                if not run_cwd and r[0]:
+                                    run_cwd = str(r[0]).strip()
+                                if r[1]:
+                                    db_model = str(r[1]).strip()
+                                if r[2]:
+                                    db_effort = str(r[2]).strip()
+                    except Exception:
+                        pass
+            if not run_cwd or not (model or meta.get("model") or db_model):
                 fp = self._find_session_jsonl(session_id)
                 if fp:
-                    resolved = _extract_jsonl_cwd(fp)
-            if resolved:
-                run_cwd = resolved
+                    if not run_cwd:
+                        run_cwd = _extract_jsonl_cwd(fp)
+                    if not (model or meta.get("model") or db_model):
+                        _, det_m = _parse_wb_jsonl(fp)
+                        if det_m:
+                            db_model = det_m
         if not run_cwd or not os.path.isdir(run_cwd):
             run_cwd = _default_cwd()
-        run_model = (model or meta.get("model") or "hy4flash-free").strip()
-        run_effort = (effort or meta.get("effort") or "high").strip().lower()
+        run_model = (model or meta.get("model") or db_model or "hy4flash-free").strip()
+        run_effort = (effort or meta.get("effort") or db_effort or "high").strip().lower()
 
         prompt = f"[附带文件: {file_path}]\n\n{text}".strip() if (file_path and os.path.isfile(file_path)) else (text or "你好")
         wb_cmd = list(_workbuddy_cmd())
@@ -916,22 +938,19 @@ class WorkBuddyAdapter(BaseAdapter):
                 with _JOBS_LOCK:
                     _JOBS[job_id]["status"] = "done"
                 return
-            timer = threading.Timer(timeout_sec, lambda: kill_proc_tree(proc.pid))
+            timed_out = False
+
+            def _on_timeout() -> None:
+                nonlocal timed_out
+                timed_out = True
+                if proc is not None:
+                    kill_proc_tree(proc.pid)
+
+            timer = threading.Timer(timeout_sec, _on_timeout)
             timer.daemon = True
             timer.start()
 
-            err_lines: list[str] = []
-
-            def _drain_err() -> None:
-                if proc.stderr:
-                    for rl in iter(proc.stderr.readline, b""):
-                        s_err = rl.decode("utf-8", "replace").strip()
-                        if s_err:
-                            err_lines.append(s_err)
-                            if len(err_lines) > 20:
-                                err_lines.pop(0)
-
-            threading.Thread(target=_drain_err, daemon=True).start()
+            err_lines, err_thread = drain_stream_bounded(proc.stderr, maxlen=60)
             last_error_msg = ""
             if proc.stdout:
                 for raw_l in iter(proc.stdout.readline, b""):
@@ -1065,6 +1084,7 @@ class WorkBuddyAdapter(BaseAdapter):
             if aborted_now and proc.poll() is None:
                 kill_proc_tree(proc.pid)
             rc = proc.wait()
+            err_thread.join(timeout=1.0)
             final_status = "done"
             final_error = None
             with _JOBS_LOCK:
@@ -1072,9 +1092,14 @@ class WorkBuddyAdapter(BaseAdapter):
                 if aborted:
                     _JOBS[job_id]["status"] = "done"
                     final_status = "aborted"
+                elif timed_out:
+                    _JOBS[job_id]["status"] = "error"
+                    final_error = f"回合超时（>{timeout_sec} 秒）"
+                    _JOBS[job_id]["error"] = final_error
+                    final_status = "error"
                 elif rc != 0 or last_error_msg:
                     _JOBS[job_id]["status"] = "error"
-                    final_error = last_error_msg or "\n".join(err_lines[-8:]) or f"WorkBuddy 退出码 {rc}"
+                    final_error = last_error_msg or "\n".join(list(err_lines)[-8:]) or f"WorkBuddy 退出码 {rc}"
                     _JOBS[job_id]["error"] = final_error
                     final_status = "error"
                 else:
@@ -1104,19 +1129,24 @@ class WorkBuddyAdapter(BaseAdapter):
                 if bs:
                     _LIVE_BUFFERS.pop(bs, None)
             end_status = "idle"
+            end_error = None
             with _JOBS_LOCK:
                 j = _JOBS.get(job_id) or {}
                 j["ended_at"] = time.time()
                 j["pid"] = None
                 if j.get("status") == "error":
                     end_status = "error"
+                    end_error = j.get("error")
                 if target_sid and _SESSION_JOB.get(target_sid) == job_id:
                     _SESSION_JOB.pop(target_sid, None)
                 for bs in bound_sids:
                     if bs and _SESSION_JOB.get(bs) == job_id:
                         _SESSION_JOB.pop(bs, None)
             if target_sid:
-                EVENT_BUS.publish("global", "session_status", {"agent": "workbuddy", "session_id": target_sid, "job_id": job_id, "status": end_status})
+                EVENT_BUS.publish("global", "session_status", {
+                    "agent": "workbuddy", "session_id": target_sid, "job_id": job_id, "status": end_status,
+                    **({"error": end_error} if end_status == "error" and end_error else {}),
+                })
 
     def _enqueue(self, sid: str | None, text: str, is_new: bool = False, **kw: Any) -> tuple[int, dict[str, Any]]:
         with _JOBS_LOCK:
@@ -1139,11 +1169,15 @@ class WorkBuddyAdapter(BaseAdapter):
         file_path = str(body.get("file") or "").strip()
         if not text and not file_path:
             return 400, {"error": "消息不能为空"}
+        try:
+            model = validate_model_id(str(body.get("model") or "")) or None
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         return self._enqueue(
             None, text, is_new=True,
             cwd=str(body.get("cwd") or "").strip() or None,
             file_path=file_path,
-            model=str(body.get("model") or "").strip() or None,
+            model=model,
             effort=str(body.get("effort") or "").strip() or None,
         )
 
@@ -1152,7 +1186,10 @@ class WorkBuddyAdapter(BaseAdapter):
         file_path = str(body.get("file") or "").strip()
         if not text and not file_path:
             return 400, {"error": "消息不能为空"}
-        model = str(body.get("model") or "").strip() or None
+        try:
+            model = validate_model_id(str(body.get("model") or "")) or None
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         effort = str(body.get("effort") or "").strip() or None
         return self._enqueue(sid, text, is_new=False, file_path=file_path, model=model, effort=effort)
 
@@ -1197,7 +1234,10 @@ class WorkBuddyAdapter(BaseAdapter):
         return 200, {"ok": True, "pinned": pinned}
 
     def switch_model(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        model = str(body.get("model") or "").strip()
+        try:
+            model = validate_model_id(str(body.get("model") or ""))
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         if not model:
             return 400, {"error": "模型不能为空"}
         self._update_meta(sid, model=model)

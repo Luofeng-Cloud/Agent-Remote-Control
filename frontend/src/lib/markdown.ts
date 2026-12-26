@@ -49,7 +49,7 @@ export interface MarkdownRenderOptions {
 
 function decodeFileUriToPath(href: string): string {
   let s = href.trim();
-  if (/^file:\/\/\//i.test(s)) s = s.slice(7);
+  if (/^file:\/\/localhost\//i.test(s)) s = s.slice(16);
   else if (/^file:\/\//i.test(s)) s = s.slice(7);
   s = s.split('#', 1)[0].split('?', 1)[0];
   try {
@@ -105,13 +105,33 @@ export function renderMarkdownHtml(raw: string, opts?: MarkdownRenderOptions): s
       } else if (/^https?:\/\//i.test(href)) {
         a.setAttribute('target', '_blank');
         a.setAttribute('rel', 'noopener noreferrer');
+      } else if (
+        opts?.baseFilePath &&
+        href &&
+        !/^(?:mailto:|tel:|data:|blob:|javascript:|#|\/\/|\/)/i.test(href) &&
+        !/^[a-z][a-z0-9+.-]*:/i.test(href)
+      ) {
+        const absPath = resolveRelativeFsPath(opts.baseFilePath, href);
+        if (absPath) {
+          a.setAttribute('data-local-file', absPath);
+          a.setAttribute('href', opts.resolveFileUrl ? opts.resolveFileUrl(absPath) : '#preview-file');
+          a.setAttribute('title', `在工作区预览：${absPath}`);
+        }
       }
     });
-    if (opts?.baseFilePath && opts?.resolveFileUrl) {
+    if (opts?.resolveFileUrl) {
       doc.querySelectorAll('img[src]').forEach((img) => {
         const src = (img.getAttribute('src') || '').trim();
-        if (!src || /^(?:https?:|data:|blob:|\/\/|\/|#)/i.test(src)) return;
-        const absPath = resolveRelativeFsPath(opts.baseFilePath!, src);
+        if (!src) return;
+        if (/^file:\/\//i.test(src)) {
+          const localPath = decodeFileUriToPath(src);
+          if (localPath) {
+            img.setAttribute('src', opts.resolveFileUrl!(localPath));
+          }
+          return;
+        }
+        if (!opts.baseFilePath || /^(?:https?:|data:|blob:|\/\/|\/|#)/i.test(src)) return;
+        const absPath = resolveRelativeFsPath(opts.baseFilePath, src);
         if (absPath) {
           img.setAttribute('src', opts.resolveFileUrl!(absPath));
         }
@@ -240,8 +260,9 @@ export function formatBytes(bytes: number): string {
 
 export function formatRelativeTime(ts: number | string | null | undefined): string {
   if (!ts) return '';
-  const num = typeof ts === 'number' ? ts : Date.parse(String(ts)) / 1000;
+  let num = typeof ts === 'number' ? ts : Date.parse(String(ts)) / 1000;
   if (!Number.isFinite(num) || num <= 0) return '';
+  if (num > 1e11) num = num / 1000;
   const sec = Math.max(0, Math.floor(Date.now() / 1000 - num));
   if (sec < 60) return '刚刚';
   if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`;

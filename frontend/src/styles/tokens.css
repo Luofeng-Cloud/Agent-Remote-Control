@@ -15,7 +15,8 @@
   --text-lg: 1rem;        /* 16px */
 
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --app-h: 100dvh;
+  --app-h: 100%;
+  --app-top: 0px;
   --kb-offset: 0px;
 
   /* Warm light/dark surface tokens using light-dark() */
@@ -68,6 +69,12 @@
   --scrollbar-track: transparent;
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
   accent-color: var(--accent);
+}
+
+@supports (height: 100dvh) {
+  :root {
+    --app-h: 100dvh;
+  }
 }
 
 :root:has(> head > meta[name="color-scheme"][content="dark"]) {

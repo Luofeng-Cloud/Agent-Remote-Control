@@ -12,15 +12,19 @@ export function RenameDialog({ open, initialTitle, onClose, onSubmit }: RenameDi
   const [title, setTitle] = useState(initialTitle);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const submitSeqRef = useRef(0);
 
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
     if (open && !dlg.open) {
+      submitSeqRef.current += 1;
       setTitle(initialTitle);
       setError('');
+      setSaving(false);
       dlg.showModal();
     } else if (!open && dlg.open) {
+      submitSeqRef.current += 1;
       dlg.close();
     }
   }, [open, initialTitle]);
@@ -36,7 +40,7 @@ export function RenameDialog({ open, initialTitle, onClose, onSubmit }: RenameDi
     };
     const onDown = (e: PointerEvent) => { outsideDown = isOutside(e); };
     const onUp = (e: PointerEvent) => {
-      if (outsideDown && isOutside(e)) dlg.close();
+      if (outsideDown && isOutside(e) && !saving) dlg.close();
     };
     dlg.addEventListener('pointerdown', onDown);
     dlg.addEventListener('pointerup', onUp);
@@ -44,21 +48,24 @@ export function RenameDialog({ open, initialTitle, onClose, onSubmit }: RenameDi
       dlg.removeEventListener('pointerdown', onDown);
       dlg.removeEventListener('pointerup', onUp);
     };
-  }, []);
+  }, [saving]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const clean = title.trim();
     if (!clean || saving) return;
+    const seq = ++submitSeqRef.current;
     setSaving(true);
     setError('');
     try {
       await onSubmit(clean);
-      onClose();
+      if (seq === submitSeqRef.current) onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '重命名失败');
+      if (seq === submitSeqRef.current) {
+        setError(err instanceof Error ? err.message : '重命名失败');
+      }
     } finally {
-      setSaving(false);
+      if (seq === submitSeqRef.current) setSaving(false);
     }
   };
 
@@ -66,8 +73,13 @@ export function RenameDialog({ open, initialTitle, onClose, onSubmit }: RenameDi
     <dialog
       ref={dialogRef}
       aria-labelledby="rename-dialog-title"
-      {...({ closedby: 'any' } as Record<string, string>)}
-      onClose={onClose}
+      {...(!saving ? ({ closedby: 'any' } as Record<string, string>) : {})}
+      onCancel={(e) => {
+        if (saving) e.preventDefault();
+      }}
+      onClose={() => {
+        if (!saving) onClose();
+      }}
     >
       <form onSubmit={handleSubmit} style={{ padding: 20, width: 'min(420px, 88vw)', display: 'flex', flexDirection: 'column', gap: 14 }}>
         <h2 id="rename-dialog-title" style={{ margin: 0, fontSize: 'var(--text-lg)' }}>
@@ -79,6 +91,7 @@ export function RenameDialog({ open, initialTitle, onClose, onSubmit }: RenameDi
           maxLength={80}
           required
           autoFocus
+          disabled={saving}
           value={title}
           onChange={(e) => setTitle(e.target.value)}
         />
@@ -87,6 +100,7 @@ export function RenameDialog({ open, initialTitle, onClose, onSubmit }: RenameDi
           <button
             type="button"
             className="header-pill-btn"
+            disabled={saving}
             onClick={onClose}
           >
             取消

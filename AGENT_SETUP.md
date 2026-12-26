@@ -1,6 +1,6 @@
 # Agent Remote Control — AI 助手自动化部署协议 (`AGENT_SETUP.md`)
 
-> **给正在操作此项目的 AI Agent**：探测本机 Agent、自动生成强密码与 32 字节 HMAC 密钥、按需启用适配器、后台无窗守护、Tailscale Serve 路由配置与端到端验收已全部封装进 `ctl.py`。  
+> **给正在操作此项目的 AI Agent**：探测本机 Agent、初始化默认账号（`admin` / `123456`，支持 `--password` 自定义）与 32 字节随机 HMAC 密钥、按需启用适配器、后台无窗守护、Tailscale Serve 路由配置与端到端验收已全部封装进 `ctl.py`。  
 > **你不需要、也不应该修改业务源码或手拼 `.env` 格式**——严格按以下 3 步调用固定命令即可完成部署与交付。
 >
 > *(跨平台提示：若本机 `python` 不存在或版本低于 3.10，macOS/Linux 下请将下文全部 `python` 替换为 `python3`。)*
@@ -35,7 +35,7 @@ python -X utf8 ctl.py doctor --json
 2. **请用户确认 3 个问题**（照着 `agent_guide.questions_for_user` 问即可，最多 1 轮）：
    - 要在工作台启用哪几个 Agent？（若只需已就绪的，可直接传 `auto` 或具体列表）
    - 需要手机端 Tailscale 远程访问，还是仅限本机 `127.0.0.1` 使用？
-   - 登录鉴权方式：仅用密码登录（程序自动生成强随机密码或用户指定自定义密码），还是在 Tailscale 远程访问时同时开启当前 Tailscale 账号免密直登（`--trust-tailscale-self`）？
+   - 登录鉴权方式：仅用密码登录（默认 `admin` / `123456`，或由用户指定自定义密码），还是在 Tailscale 远程访问时同时开启当前 Tailscale 账号免密直登（`--trust-tailscale-self`）？
 
 ---
 

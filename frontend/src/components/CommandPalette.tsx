@@ -154,6 +154,7 @@ export function CommandPalette({
       {...({ closedby: 'any' } as Record<string, string>)}
       onClose={onClose}
       onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
         if (e.key === 'ArrowDown') {
           e.preventDefault();
           moveSelection(1);

@@ -85,6 +85,13 @@ class _PayloadTooLarge(Exception):
     pass
 
 
+def _supports_checkpoints(ad: Any) -> bool:
+    try:
+        return ad.capabilities().get("file_checkpoint", True) is not False
+    except Exception:
+        return False
+
+
 def _count_user_turns(ad: Any, sid: str) -> int | None:
     try:
         if hasattr(ad, "count_user_turns"):
@@ -161,6 +168,9 @@ def _all_versioned_icons() -> dict[str, str]:
 
 
 _LOG_LOCK = threading.Lock()
+_SORTED_ADAPTERS_LOCK = threading.Lock()
+_SORTED_ADAPTERS_CACHE: tuple[float, list[tuple[Any, dict[str, Any]]]] = (0.0, [])
+_SORTED_ADAPTERS_TTL = 5.0
 
 
 def log(msg: str) -> None:
@@ -283,8 +293,12 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         return
 
     def _client_ip(self) -> str:
-        fwd = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-        return fwd or self.client_address[0]
+        peer = self.client_address[0] if self.client_address else ""
+        if peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1") and self._is_https_req():
+            parts = [p.strip() for p in (self.headers.get("X-Forwarded-For") or "").split(",") if p.strip()]
+            if parts:
+                return parts[-1]
+        return peer
 
     def _is_https_req(self) -> bool:
         proto = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
@@ -382,7 +396,15 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             p = p[3:]
         return p, (raw_path.split("?", 1)[1] if "?" in raw_path else "")
 
-    def _sorted_adapters(self) -> list[tuple[Any, dict[str, Any]]]:
+    def _sorted_adapters(self, *, use_cache: bool = True) -> list[tuple[Any, dict[str, Any]]]:
+        global _SORTED_ADAPTERS_CACHE
+        now = time.monotonic()
+        if use_cache:
+            with _SORTED_ADAPTERS_LOCK:
+                ts, cached = _SORTED_ADAPTERS_CACHE
+                if cached and (now - ts) < _SORTED_ADAPTERS_TTL and len(cached) == len(ADAPTERS):
+                    return list(cached)
+
         ads = list(ADAPTERS.values())
 
         def _probe(ad: Any) -> tuple[Any, dict[str, Any]]:
@@ -398,6 +420,8 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(ads), 10)) as pool:
                 items = list(pool.map(_probe, ads))
         items.sort(key=lambda pair: (0 if bool(pair[1].get("ok")) else 1, (pair[0].label or pair[0].id).lower()))
+        with _SORTED_ADAPTERS_LOCK:
+            _SORTED_ADAPTERS_CACHE = (time.monotonic(), list(items))
         return items
 
     def _public_config(self) -> dict[str, Any]:
@@ -476,6 +500,8 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
 
     def _render_index_html(self, raw: bytes, rel_path: str, query: str = "") -> bytes:
         icon_map = _all_versioned_icons()
+        seg = rel_path.lstrip("/").replace("v2/", "", 1).split("/", 1)[0]
+        matched_agent_subpath = seg if seg in icon_map else ""
         initial_agent = ""
         if RUNTIME_CFG["mode"] == "single" and RUNTIME_CFG["single_agent"] in icon_map:
             initial_agent = RUNTIME_CFG["single_agent"]
@@ -484,10 +510,8 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             q_agent = (qs.get("agent") or [""])[0]
             if q_agent in icon_map:
                 initial_agent = q_agent
-        if not initial_agent:
-            seg = rel_path.lstrip("/").replace("v2/", "", 1).split("/", 1)[0]
-            if seg in icon_map:
-                initial_agent = seg
+        if not initial_agent and matched_agent_subpath:
+            initial_agent = matched_agent_subpath
         if not initial_agent:
             initial_agent = "antigravity"
         initial_icon = icon_map.get(initial_agent) or _versioned_icon("icons/antigravity.png", "antigravity")
@@ -507,7 +531,10 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         text = text.replace('href="icons/antigravity.png"', f'href="{initial_icon}"')
         text = text.replace(
             "window.__ARC_ICONS__={};",
-            f"window.__ARC_ICONS__={json.dumps(icon_map, ensure_ascii=False)};",
+            (
+                f"window.__ARC_ICONS__={json.dumps(icon_map, ensure_ascii=False)};"
+                f"window.__ARC_AGENT_SUBPATH__={json.dumps(matched_agent_subpath, ensure_ascii=False)};"
+            ),
         )
         return text.encode("utf-8")
 
@@ -630,18 +657,16 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             q = lambda k, d="": (qs.get(k) or [d])[0]
 
             if path == "/api/health":
-                if q("quick", "").lower() in ("1", "true"):
-                    return self._json(200, {
-                        "ok": True,
-                        "version": "2.1",
-                        "mode": RUNTIME_CFG["mode"],
-                        "single_agent": RUNTIME_CFG["single_agent"],
-                    })
-                return self._json(200, {
+                base_health = {
                     "ok": True,
                     "version": "2.1",
                     "mode": RUNTIME_CFG["mode"],
                     "single_agent": RUNTIME_CFG["single_agent"],
+                }
+                if q("quick", "").lower() in ("1", "true") or not self._authed_user():
+                    return self._json(200, base_health)
+                return self._json(200, {
+                    **base_health,
                     "agents": {ad.id: st for ad, st in self._sorted_adapters()},
                 })
 
@@ -670,7 +695,8 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
 
             raw_p = self.path.split("?", 1)[0]
             if raw_p in ("/v2", *(f"/{a}" for a in AGENT_SUBPATHS), *(f"/v2/{a}" for a in AGENT_SUBPATHS)):
-                loc = raw_p + "/" + (f"?{query}" if query else "")
+                seg_name = raw_p.rsplit("/", 1)[-1]
+                loc = f"{seg_name}/" + (f"?{query}" if query else "")
                 self.send_response(302)
                 self.send_header("Location", loc)
                 self.send_header("Content-Length", "0")
@@ -679,9 +705,12 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
 
             if self._serve_static(path, query):
                 return
-            raw_p = self.path.split("?", 1)[0]
             if not path.startswith("/api/") and "." not in Path(path.rstrip("/") or "/").name:
-                target = ("/v2/" if (raw_p == "/v2" or raw_p.startswith("/v2/")) else "/") + (f"?{query}" if query else "")
+                # Subpath-safe relative redirect so non-root --serve-path proxies stay under their mount prefix
+                segs = [s for s in path.split("/") if s]
+                up_count = max(0, len(segs) - (0 if path.endswith("/") else 1))
+                rel_up = ("../" * up_count) if up_count > 0 else "./"
+                target = rel_up + (f"?{query}" if query else "")
                 self.send_response(302)
                 self.send_header("Location", target)
                 self.send_header("Content-Length", "0")
@@ -922,22 +951,33 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             code, res = ad.get_changes(sid)
             return self._json(code, res)
 
+        m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/sessions/([^/]+)/checkpoints", path)
+        if m:
+            agent_key = m.group(1)
+            ad = ADAPTERS.get(agent_key)
+            if not ad:
+                return self._json(404, {"error": "未知或未启用的 Agent"})
+            sid = urllib.parse.unquote(m.group(2))
+            if not _is_safe_sid(sid):
+                return self._json(400, {"error": "非法会话 ID"})
+            return self._json(200, {"checkpoints": CHECKPOINT_MANAGER.list_checkpoints(agent_key, sid)})
+
         m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/sessions/([^/]+)/rewind-preview", path)
         if m:
             agent_key = m.group(1)
             ad = ADAPTERS.get(agent_key)
             if not ad:
                 return self._json(404, {"error": "未知或未启用的 Agent"})
-            if not ad.capabilities().get("rewind"):
-                return self._json(400, {"error": "该 Agent 暂不支持原地撤回历史对话"})
+            if not _supports_checkpoints(ad):
+                return self._json(400, {"error": "该 Agent 暂不支持工作区文件快照"})
             sid = urllib.parse.unquote(m.group(2))
             if not _is_safe_sid(sid):
                 return self._json(400, {"error": "非法会话 ID"})
-            ti_val = body.get("turn_index")
-            if isinstance(ti_val, bool) or ti_val is None:
+            ti_raw = q("turn_index", "").strip()
+            if not ti_raw:
                 return self._json(400, {"error": "缺少或无效的轮次索引"})
             try:
-                turn_index = int(str(ti_val).strip())
+                turn_index = int(ti_raw)
             except (ValueError, TypeError):
                 return self._json(400, {"error": "无效的轮次索引"})
             if turn_index < 0:
@@ -978,7 +1018,9 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             jid = urllib.parse.unquote(m.group(2))
             code, res = ad.get_job(jid)
             if code == 200 and isinstance(res, dict) and res.get("session_id"):
-                CHECKPOINT_MANAGER.bind_job_session(agent_key, jid, str(res["session_id"]))
+                real_sid = str(res["session_id"])
+                CHECKPOINT_MANAGER.bind_job_session(agent_key, jid, real_sid)
+                QUEUE_MANAGER.bind_job_session(agent_key, jid, real_sid)
             return self._json(code, res)
 
         m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/models", path)
@@ -1018,16 +1060,20 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             if not ad:
                 return self._json(404, {"error": "未知或未启用的 Agent"})
             snap = None
-            if ad.capabilities().get("rewind"):
-                snap = CHECKPOINT_MANAGER.capture_snapshot(str(body.get("cwd") or ""))
+            if _supports_checkpoints(ad):
+                eff_cwd = str(body.get("cwd") or "").strip() or (ad.default_cwd() if hasattr(ad, "default_cwd") else "")
+                snap = CHECKPOINT_MANAGER.capture_snapshot(eff_cwd)
             code, res = ad.new_conversation(body)
             if code == 200 and isinstance(res, dict):
                 if res.get("session_id"):
                     QUEUE_MANAGER.record_sent(agent_key, str(res["session_id"]), body)
                     if snap is not None:
                         CHECKPOINT_MANAGER.bind_turn(agent_key, str(res["session_id"]), 0, snap, str(body.get("text") or "")[:60])
-                elif res.get("job_id") and snap is not None:
-                    CHECKPOINT_MANAGER.stage_job(agent_key, str(res["job_id"]), snap, str(body.get("text") or "")[:60])
+                elif res.get("job_id"):
+                    jid_str = str(res["job_id"])
+                    QUEUE_MANAGER.stage_sent(agent_key, jid_str, body)
+                    if snap is not None:
+                        CHECKPOINT_MANAGER.stage_job(agent_key, jid_str, snap, str(body.get("text") or "")[:60])
             return self._json(code, res)
 
         m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/sessions/([^/]+)/queue/(pause|resume|clear|remove|prioritize|send-now)", path)
@@ -1055,22 +1101,62 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 code, res = QUEUE_MANAGER.send_now(agent_key, sid, item_id, ad)
             return self._json(code, res)
 
+        m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/sessions/([^/]+)/checkpoints/restore", path)
+        if m:
+            agent_key = m.group(1)
+            ad = ADAPTERS.get(agent_key)
+            if not ad:
+                return self._json(404, {"error": "未知或未启用的 Agent"})
+            if not _supports_checkpoints(ad):
+                return self._json(400, {"error": "该 Agent 暂不支持工作区文件快照"})
+            sid = urllib.parse.unquote(m.group(2))
+            if not _is_safe_sid(sid):
+                return self._json(400, {"error": "非法会话 ID"})
+            ti_val = body.get("turn_index")
+            if isinstance(ti_val, bool) or ti_val is None or str(ti_val).strip() == "":
+                return self._json(400, {"error": "缺少或无效的轮次索引"})
+            try:
+                turn_index = int(ti_val)
+            except (ValueError, TypeError):
+                return self._json(400, {"error": "无效的轮次索引"})
+            if turn_index < 0:
+                return self._json(400, {"error": "无效的轮次索引"})
+            if sid in ad.active_session_ids():
+                return self._json(409, {"error": "当前会话正在运行，请先停止后再还原文件"})
+            with QUEUE_MANAGER.session_lock(agent_key, sid):
+                if sid in ad.active_session_ids():
+                    return self._json(409, {"error": "当前会话正在运行，请先停止后再还原文件"})
+                fres = CHECKPOINT_MANAGER.restore_checkpoint(
+                    agent_key,
+                    sid,
+                    turn_index,
+                    prune_after=bool(body.get("prune_after", False)),
+                )
+                if fres.get("ok"):
+                    EVENT_BUS.publish(
+                        f"session:{agent_key}:{sid}",
+                        "session_updated",
+                        {"session_id": sid, "files_restored": True},
+                    )
+                    return self._json(200, fres)
+                return self._json(400, {**fres, "error": fres.get("error") or "还原文件快照失败"})
+
         m = re.fullmatch(r"/api/a/([a-z0-9_-]+)/sessions/([^/]+)/rewind-preview", path)
         if m:
             agent_key = m.group(1)
             ad = ADAPTERS.get(agent_key)
             if not ad:
                 return self._json(404, {"error": "未知或未启用的 Agent"})
-            if not ad.capabilities().get("rewind"):
-                return self._json(400, {"error": "该 Agent 暂不支持原地撤回历史对话"})
+            if not _supports_checkpoints(ad):
+                return self._json(400, {"error": "该 Agent 暂不支持工作区文件快照"})
             sid = urllib.parse.unquote(m.group(2))
             if not _is_safe_sid(sid):
                 return self._json(400, {"error": "非法会话 ID"})
             ti_val = body.get("turn_index")
-            if isinstance(ti_val, bool) or ti_val is None:
+            if isinstance(ti_val, bool) or ti_val is None or str(ti_val).strip() == "":
                 return self._json(400, {"error": "缺少或无效的轮次索引"})
             try:
-                turn_index = int(str(ti_val).strip())
+                turn_index = int(ti_val)
             except (ValueError, TypeError):
                 return self._json(400, {"error": "无效的轮次索引"})
             if turn_index < 0:
@@ -1100,16 +1186,17 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 return self._json(400, {"error": "非法会话 ID"})
             act = m.group(3)
             if act == "send":
-                cp_snap = None
-                cp_turn_idx: int | None = None
-                if ad.capabilities().get("rewind") and sid not in ad.active_session_ids():
-                    cp_turn_idx = _count_user_turns(ad, sid)
-                    cp_snap = CHECKPOINT_MANAGER.capture_snapshot(ad.get_session_cwd(sid))
-                code, res = ad.send_message(sid, body)
-                if code == 200:
-                    QUEUE_MANAGER.record_sent(agent_key, sid, body)
-                    if cp_snap is not None and cp_turn_idx is not None:
-                        CHECKPOINT_MANAGER.bind_turn(agent_key, sid, cp_turn_idx, cp_snap, str(body.get("text") or "")[:60])
+                with QUEUE_MANAGER.session_lock(agent_key, sid):
+                    cp_snap = None
+                    cp_turn_idx: int | None = None
+                    if _supports_checkpoints(ad) and sid not in ad.active_session_ids():
+                        cp_turn_idx = _count_user_turns(ad, sid)
+                        cp_snap = CHECKPOINT_MANAGER.capture_snapshot(ad.get_session_cwd(sid))
+                    code, res = ad.send_message(sid, body)
+                    if code == 200:
+                        QUEUE_MANAGER.record_sent(agent_key, sid, body)
+                        if cp_snap is not None and cp_turn_idx is not None:
+                            CHECKPOINT_MANAGER.bind_turn(agent_key, sid, cp_turn_idx, cp_snap, str(body.get("text") or "")[:60])
             elif act == "abort":
                 queue_snap = QUEUE_MANAGER.on_manual_abort(agent_key, sid)
                 code, res = ad.abort_session(sid)
@@ -1125,24 +1212,34 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             elif act == "model":
                 code, res = ad.switch_model(sid, body)
             elif act == "rewind":
-                if QUEUE_MANAGER.snapshot(agent_key, sid).get("items"):
+                ti_raw = body.get("turn_index")
+                parsed_ti: int | None = None
+                if ti_raw is not None and str(ti_raw).strip() != "":
+                    if isinstance(ti_raw, bool):
+                        return self._json(400, {"error": "无效的轮次索引"})
+                    try:
+                        parsed_ti = int(ti_raw)
+                    except (ValueError, TypeError):
+                        return self._json(400, {"error": "无效的轮次索引"})
+                    if parsed_ti < 0:
+                        return self._json(400, {"error": "无效的轮次索引"})
+                with QUEUE_MANAGER.session_lock(agent_key, sid):
                     QUEUE_MANAGER.on_manual_abort(agent_key, sid, force=True)
-                code, res = ad.rewind_session(sid, body)
-                if code == 200:
-                    ti_val = body.get("turn_index")
-                    restore_files = bool(body.get("restore_files", False))
-                    if isinstance(ti_val, int) and not isinstance(ti_val, bool) and ti_val >= 0:
-                        if restore_files:
-                            fres = CHECKPOINT_MANAGER.restore_checkpoint(agent_key, sid, ti_val)
-                            if isinstance(res, dict):
-                                res["file_restore"] = fres
-                        else:
-                            CHECKPOINT_MANAGER.prune_from_turn(agent_key, sid, ti_val)
-                    EVENT_BUS.publish(f"session:{agent_key}:{sid}", "session_updated", {
-                        "session_id": sid,
-                        "rewound": True,
-                    })
-                    EVENT_BUS.publish("global", "sessions_changed", {"agent": agent_key})
+                    code, res = ad.rewind_session(sid, body)
+                    if code == 200:
+                        restore_files = bool(body.get("restore_files", False))
+                        if parsed_ti is not None:
+                            if restore_files:
+                                fres = CHECKPOINT_MANAGER.restore_checkpoint(agent_key, sid, parsed_ti)
+                                if isinstance(res, dict):
+                                    res["file_restore"] = fres
+                            else:
+                                CHECKPOINT_MANAGER.prune_from_turn(agent_key, sid, parsed_ti)
+                        EVENT_BUS.publish(f"session:{agent_key}:{sid}", "session_updated", {
+                            "session_id": sid,
+                            "rewound": True,
+                        })
+                        EVENT_BUS.publish("global", "sessions_changed", {"agent": agent_key})
             else:
                 code, res = ad.switch_effort(sid, body)
             return self._json(code, res)
@@ -1152,7 +1249,7 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = (os.name != "nt")
     request_queue_size = 64
 
     def handle_error(self, request: Any, client_address: Any) -> None:
@@ -1227,7 +1324,16 @@ def main() -> None:
     )
     QUEUE_MANAGER.start(lambda: ADAPTERS)
     load_credentials(ENV_FILE)
-    srv = ThreadingHTTPServer((host, port), GatewayHandler)
+    try:
+        srv = ThreadingHTTPServer((host, port), GatewayHandler)
+    except OSError as exc:
+        log(f"[gateway] bind failed on {host}:{port}: {exc}")
+        if sys.stderr is not None:
+            try:
+                print(f"[gateway] bind failed on {host}:{port}: {exc}", file=sys.stderr)
+            except OSError:
+                pass
+        sys.exit(1)
     pid_file.write_text(str(os.getpid()), encoding="utf-8")
     log(
         f"ARC Gateway listening on http://{host}:{port} pid={os.getpid()} "

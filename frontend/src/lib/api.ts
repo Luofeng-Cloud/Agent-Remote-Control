@@ -2,6 +2,8 @@ import type {
   AgentId,
   AgentMeta,
   AppConfig,
+  CheckpointRecord,
+  CheckpointRestoreResult,
   FileTreeEntry,
   ModelsResponse,
   PendingAttachment,
@@ -15,8 +17,64 @@ import type {
   RewindPreview,
 } from '../types';
 
+export const KNOWN_AGENT_IDS: ReadonlySet<string> = new Set([
+  'antigravity',
+  'claude',
+  'codex',
+  'deepseek',
+  'hermes',
+  'kimi',
+  'minimax',
+  'mimo',
+  'opencode',
+  'workbuddy',
+]);
+
+function getServerAgentSubpath(): string | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const val = (window as { __ARC_AGENT_SUBPATH__?: unknown }).__ARC_AGENT_SUBPATH__;
+  return typeof val === 'string' ? val : undefined;
+}
+
+export function setServerAgentSubpath(agent: string): void {
+  if (typeof window === 'undefined') return;
+  const w = window as { __ARC_AGENT_SUBPATH__?: string };
+  if (typeof w.__ARC_AGENT_SUBPATH__ === 'string') {
+    w.__ARC_AGENT_SUBPATH__ = agent;
+  }
+}
+
+export function parseLocationPath(pathname: string = location.pathname): {
+  basePrefix: string;
+  agentSeg: string;
+} {
+  const segs = pathname.split('/').filter(Boolean);
+  if (segs.length > 0 && segs[segs.length - 1] === 'index.html') {
+    segs.pop();
+  }
+  const serverSubpath = getServerAgentSubpath();
+  if (segs.length > 0) {
+    const last = segs[segs.length - 1];
+    const isAgentSubpath =
+      serverSubpath !== undefined
+        ? Boolean(serverSubpath) && last === serverSubpath
+        : KNOWN_AGENT_IDS.has(last);
+    if (isAgentSubpath) {
+      const agentSeg = segs.pop()!;
+      return {
+        basePrefix: segs.length > 0 ? `/${segs.join('/')}` : '',
+        agentSeg,
+      };
+    }
+  }
+  return {
+    basePrefix: segs.length > 0 ? `/${segs.join('/')}` : '',
+    agentSeg: '',
+  };
+}
+
 export function getApiPrefix(): string {
-  return location.pathname.startsWith('/v2') ? '/v2' : '';
+  return parseLocationPath().basePrefix;
 }
 
 export function apiUrl(path: string): string {
@@ -38,6 +96,28 @@ export class UnauthorizedError extends Error {
   }
 }
 
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+export function notifyUnauthorized(): void {
+  unauthorizedHandler?.();
+}
+
+export async function fetchAuthorized(url: string, init: RequestInit = {}): Promise<Response> {
+  const res = await fetch(url, {
+    credentials: 'same-origin',
+    ...init,
+  });
+  if (res.status === 401) {
+    notifyUnauthorized();
+    throw new UnauthorizedError();
+  }
+  return res;
+}
+
 export async function apiFetch<T = unknown>(
   path: string,
   opts: RequestInit & { allow401?: boolean } = {}
@@ -53,6 +133,7 @@ export async function apiFetch<T = unknown>(
   });
 
   if (res.status === 401 && !allow401) {
+    notifyUnauthorized();
     throw new UnauthorizedError();
   }
 
@@ -219,6 +300,18 @@ export const api = {
   getRewindPreview: (agent: AgentId, sid: string, turnIndex: number) =>
     apiFetch<RewindPreview>(
       `/api/a/${agent}/sessions/${encodeURIComponent(sid)}/rewind-preview?turn_index=${turnIndex}`
+    ),
+  listCheckpoints: (agent: AgentId, sid: string) =>
+    apiFetch<{ checkpoints: CheckpointRecord[] }>(
+      `/api/a/${agent}/sessions/${encodeURIComponent(sid)}/checkpoints`
+    ),
+  restoreCheckpoint: (agent: AgentId, sid: string, turnIndex: number, pruneAfter = false) =>
+    apiFetch<CheckpointRestoreResult>(
+      `/api/a/${agent}/sessions/${encodeURIComponent(sid)}/checkpoints/restore`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ turn_index: turnIndex, prune_after: pruneAfter }),
+      }
     ),
   listTree: (agent: AgentId, path = '') => {
     const qs = new URLSearchParams({ agent });

@@ -28,6 +28,32 @@ def sqlite_sig(db_path: Path | None) -> tuple[tuple[int, int] | None, ...]:
     )
 
 
+def is_live_already_persisted(
+    messages: list[dict[str, Any]],
+    live_content: str,
+    live_reason: str = "",
+) -> bool:
+    """Return True if the live streaming buffer is already present in the last persisted assistant turn."""
+    lc = (live_content or "").strip()
+    lr = (live_reason or "").strip()
+    if not lc and not lr:
+        return False
+    last_assistant: dict[str, Any] | None = None
+    for m in reversed(messages):
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            last_assistant = m
+            break
+    if last_assistant is None:
+        return False
+    mc = str(last_assistant.get("content") or "").strip()
+    mr = str(last_assistant.get("reasoning") or "").strip()
+    if lc and not (mc and lc in mc):
+        return False
+    if lr and not (mr and lr in mr):
+        return False
+    return True
+
+
 class BaseAdapter:
     """Common interface implemented by each agent adapter.
 
@@ -43,6 +69,9 @@ class BaseAdapter:
     icon_path: str = ""
 
     def meta(self, status: dict[str, Any] | None = None) -> dict[str, Any]:
+        caps = dict(self.capabilities() or {})
+        caps.setdefault("file_checkpoint", True)
+        caps.setdefault("fork_rewind", True)
         return {
             "id": self.id,
             "label": self.label,
@@ -50,7 +79,7 @@ class BaseAdapter:
             "badge": self.badge,
             "accent": self.accent,
             "icon": self.icon_path or f"icons/{self.id}.png",
-            "capabilities": self.capabilities(),
+            "capabilities": caps,
             "status": status if status is not None else self.health_info(),
         }
 
@@ -63,6 +92,8 @@ class BaseAdapter:
             "archive": False,
             "pin": False,
             "rewind": False,
+            "file_checkpoint": True,
+            "fork_rewind": True,
             "upload_file": True,
             "upload_image": True,
         }
@@ -95,6 +126,9 @@ class BaseAdapter:
 
     def sessions_fingerprint(self) -> Any:
         return None
+
+    def default_cwd(self) -> str:
+        return ""
 
     def get_session_cwd(self, sid: str) -> str:
         code, res = self.get_session(sid)

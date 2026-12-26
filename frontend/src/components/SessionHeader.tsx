@@ -1,5 +1,5 @@
-import { FolderTree, GitBranch, Menu, PanelLeftOpen, Square } from 'lucide-react';
-import type { SessionDetail } from '../types';
+import { Bell, BellOff, FolderTree, GitBranch, Menu, PanelLeftOpen, RefreshCw, Square, WifiOff } from 'lucide-react';
+import type { SessionDetail, SseConnectionState } from '../types';
 
 interface SessionHeaderProps {
   title: string;
@@ -8,6 +8,10 @@ interface SessionHeaderProps {
   changedCount: number;
   drawerOpen: boolean;
   sidebarCollapsed: boolean;
+  connectionState: SseConnectionState;
+  alertsEnabled: boolean;
+  onReconnect: () => void;
+  onToggleAlerts: () => void;
   onOpenMobileSidebar: () => void;
   onExpandDesktopSidebar: () => void;
   onToggleDrawer: () => void;
@@ -21,12 +25,17 @@ export function SessionHeader({
   changedCount,
   drawerOpen,
   sidebarCollapsed,
+  connectionState,
+  alertsEnabled,
+  onReconnect,
+  onToggleAlerts,
   onOpenMobileSidebar,
   onExpandDesktopSidebar,
   onToggleDrawer,
   onAbort,
 }: SessionHeaderProps) {
   const cwdShort = session?.cwd ? session.cwd.split(/[\\/]/).filter(Boolean).pop() || session.cwd : '';
+  const showConnPill = connectionState === 'reconnecting' || connectionState === 'offline';
 
   return (
     <header className="stage-header">
@@ -64,6 +73,29 @@ export function SessionHeader({
       </div>
 
       <div className="header-right">
+        {showConnPill ? (
+          <button
+            type="button"
+            className="header-pill-btn conn-warn"
+            title="连接中断，点击立即重连"
+            onClick={onReconnect}
+          >
+            {connectionState === 'offline' ? <WifiOff size={13} /> : <RefreshCw size={13} className="spin" />}
+            <span>{connectionState === 'offline' ? '已离线' : '重连中'}</span>
+          </button>
+        ) : null}
+
+        <button
+          type="button"
+          className={`icon-btn${alertsEnabled ? ' alert-active' : ''}`}
+          aria-pressed={alertsEnabled}
+          title={alertsEnabled ? '已完成/报错提醒已开启（点击关闭）' : '开启任务完成与报错提醒'}
+          aria-label={alertsEnabled ? '关闭完成提醒' : '开启完成提醒'}
+          onClick={onToggleAlerts}
+        >
+          {alertsEnabled ? <Bell size={15} /> : <BellOff size={15} />}
+        </button>
+
         {isRunning ? (
           <button
             type="button"

@@ -20,16 +20,16 @@ from typing import Any
 APP_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(APP_DIR))
 
-from shared.auth import DEFAULT_WEB_PASSWORD, DEFAULT_WEB_USER, describe_credentials, generate_strong_password, load_credentials  # noqa: E402
+from shared.auth import DEFAULT_WEB_PASSWORD, DEFAULT_WEB_USER, describe_credentials, load_credentials  # noqa: E402
 from shared.proc import (  # noqa: E402
     CREATE_NO_WINDOW,
     decode_text,
     detect_tailscale_host,
     detect_tailscale_status,
-    find_tailscale_bin,
     kill_proc_tree,
     parse_env_file,
     pid_alive,
+    tcp_port_open,
     upsert_env_kv,
 )
 
@@ -53,10 +53,18 @@ AGENT_DEFS = [
 VALID_AGENT_KEYS = [x[0] for x in AGENT_DEFS]
 
 
+def _probe_host(env: dict[str, str] | None = None) -> str:
+    cfg = env if env is not None else parse_env_file(ENV_FILE)
+    h = (cfg.get("ARC2_HOST") or os.environ.get("ARC2_HOST") or "127.0.0.1").strip()
+    if not h or h in ("0.0.0.0", "::", "*"):
+        return "127.0.0.1"
+    return h
+
+
 def _port() -> int:
     env = parse_env_file(ENV_FILE)
     try:
-        return int((env.get("ARC2_PORT") or "9300").strip())
+        return int((env.get("ARC2_PORT") or os.environ.get("ARC2_PORT") or "9300").strip())
     except ValueError:
         return 9300
 
@@ -81,6 +89,128 @@ def _normalize_serve_path(raw: str) -> str:
     if len(s) > 1:
         s = s.rstrip("/")
     return s or "/"
+
+
+def _format_remote_url(ts_host: str, serve_path: str) -> str:
+    host = (ts_host or "").strip()
+    if not host:
+        return ""
+    norm = _normalize_serve_path(serve_path)
+    if norm == "/":
+        return f"https://{host}/"
+    return f"https://{host}{norm.rstrip('/')}/"
+
+
+def _read_pid(pid_file: Path) -> int | None:
+    try:
+        raw = pid_file.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _inspect_pid_cmdline(pid: int) -> tuple[bool, str]:
+    """Inspect OS process name/cmdline for ``pid``. Returns (ok, text)."""
+    if pid <= 0:
+        return True, ""
+    if os.name == "nt":
+        ps_script = (
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+            f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}' -ErrorAction Stop; "
+            "if ($p) { [Console]::Out.Write(($p.Name + \"`n\" + $p.CommandLine)) }"
+        )
+        try:
+            r = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command", ps_script],
+                capture_output=True,
+                timeout=8,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if r.returncode != 0:
+                return False, ""
+            return True, decode_text(r.stdout or b"").strip()
+        except Exception:
+            return False, ""
+
+    proc_cmd = Path(f"/proc/{int(pid)}/cmdline")
+    if proc_cmd.is_file():
+        try:
+            raw = proc_cmd.read_bytes()
+            return True, raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+        except OSError:
+            pass
+    try:
+        r = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "args="],
+            capture_output=True,
+            timeout=5,
+        )
+        if r.returncode == 0:
+            return True, decode_text(r.stdout or b"").strip()
+    except Exception:
+        pass
+    return False, ""
+
+
+def _is_gateway_pid(pid: int) -> tuple[bool | None, str]:
+    """Verify whether ``pid`` belongs to ARC's ``gateway.py``.
+
+    Returns ``(True, cmdline)`` if confirmed, ``(False, detail)`` if another
+    process or absent, or ``(None, detail)`` when OS inspection could not confirm.
+    """
+    ok, info = _inspect_pid_cmdline(pid)
+    if not ok:
+        return None, ""
+    if not info:
+        return False, ""
+
+    if os.name == "nt":
+        lines = info.splitlines()
+        proc_name = lines[0].strip().lower() if lines else ""
+        cmdline = "\n".join(lines[1:]).strip() if len(lines) > 1 else ""
+        if not cmdline:
+            if "python" in proc_name:
+                return None, proc_name
+            return False, proc_name
+    else:
+        cmdline = info
+
+    gw_full = os.path.normcase(str(GATEWAY_PY))
+    if gw_full and gw_full in os.path.normcase(cmdline):
+        return True, cmdline
+    if re.search(r"(?:^|[/\\\"'\s])gateway\.py(?=$|[\"' \t\r\n])", cmdline, re.IGNORECASE):
+        return True, cmdline
+    return False, cmdline
+
+
+def _extract_port_from_cmdline(cmdline: str) -> int:
+    m = re.search(r"--port(?:=|\s+)(\d+)", cmdline or "")
+    if m:
+        try:
+            p = int(m.group(1))
+            if 1 <= p <= 65535:
+                return p
+        except ValueError:
+            pass
+    return 0
+
+
+def _wait_stopped(pid: int, host: str, port: int = 0, timeout: float = 5.0) -> bool:
+    """Wait briefly for a stopped gateway PID to exit and release its listening port."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        proc_dead = not pid_alive(pid)
+        port_free = (port <= 0) or (not tcp_port_open(host, port, timeout=0.15))
+        if proc_dead and port_free:
+            return True
+        time.sleep(0.15)
+    return (not pid_alive(pid)) and ((port <= 0) or (not tcp_port_open(host, port, timeout=0.15)))
 
 
 def _resolve_target(mode: str, agent: str, port_override: int) -> tuple[str, str, int, Path, Path]:
@@ -113,15 +243,29 @@ def _http_get(url: str, timeout: float = 3.0) -> tuple[int, bytes]:
         return 0, b""
 
 
-def _health(port: int) -> bool:
-    code, body = _http_get(f"http://127.0.0.1:{port}/api/health?quick=1", timeout=2.5)
+def _health_info(port: int, host: str = "127.0.0.1") -> dict[str, Any] | None:
+    code, body = _http_get(f"http://{host}:{port}/api/health?quick=1", timeout=2.5)
     if code != 200:
-        return False
+        return None
     try:
         obj = json.loads(body.decode("utf-8"))
-        return bool(obj.get("ok"))
+        if isinstance(obj, dict) and obj.get("ok"):
+            return obj
     except Exception:
+        pass
+    return None
+
+
+def _health(port: int, *, mode: str = "", agent: str = "", host: str = "127.0.0.1") -> bool:
+    info = _health_info(port, host=host)
+    if not info:
         return False
+    if mode and str(info.get("mode") or "").strip().lower() != mode.strip().lower():
+        return False
+    if mode == "single" and agent:
+        if str(info.get("single_agent") or "").strip().lower() != agent.strip().lower():
+            return False
+    return True
 
 
 def _tail_log(log_file: Path, max_lines: int = 20) -> list[str]:
@@ -160,7 +304,18 @@ def _parse_trusted_tailscale_users(raw: str) -> list[str]:
     return out
 
 
-def _spawn_detached(cmd: list[str]) -> None:
+def _append_log(log_file: Path | None, message: str) -> None:
+    if not log_file:
+        return
+    try:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with log_file.open("a", encoding="utf-8", errors="replace") as f:
+            f.write(f"[{ts}] [ctl] {message}\n")
+    except OSError:
+        pass
+
+
+def _spawn_detached(cmd: list[str], log_file: Path | None = None) -> int | None:
     if os.name == "nt":
         cmdline = subprocess.list2cmdline(cmd)
         escaped_cmd = cmdline.replace("'", "''")
@@ -169,27 +324,51 @@ def _spawn_detached(cmd: list[str]) -> None:
             "$startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }; "
             f"$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
             f"-Arguments @{{ CommandLine = '{escaped_cmd}'; CurrentDirectory = '{escaped_cwd}'; ProcessStartupInformation = $startup }}; "
-            f"if ($r.ReturnValue -ne 0) {{ exit $r.ReturnValue }}"
+            "if ($r.ReturnValue -ne 0) { exit $r.ReturnValue }; "
+            "if ($r.ProcessId) { Write-Output $r.ProcessId }"
         )
-        r = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            creationflags=CREATE_NO_WINDOW,
+        try:
+            r = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if r.returncode == 0:
+                raw_pid = (r.stdout or "").strip().splitlines()
+                if raw_pid and raw_pid[-1].strip().isdigit():
+                    return int(raw_pid[-1].strip())
+                return None
+            _append_log(log_file, f"CIM spawn returned {r.returncode}; falling back to Popen")
+        except Exception as exc:
+            _append_log(log_file, f"CIM spawn exception ({exc!r}); falling back to Popen")
+
+    err_fh = None
+    try:
+        if log_file is not None:
+            try:
+                log_file.parent.mkdir(parents=True, exist_ok=True)
+                err_fh = log_file.open("ab")
+            except OSError:
+                err_fh = None
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(APP_DIR),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=err_fh if err_fh is not None else subprocess.DEVNULL,
+            creationflags=(CREATE_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)) if os.name == "nt" else 0,
+            start_new_session=(os.name != "nt"),
+            close_fds=True,
         )
-        if r.returncode == 0:
-            return
-    subprocess.Popen(
-        cmd,
-        cwd=str(APP_DIR),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=0x08000208 if os.name == "nt" else 0,
-        start_new_session=(os.name != "nt"),
-        close_fds=True,
-    )
+        return proc.pid
+    finally:
+        if err_fh is not None:
+            try:
+                err_fh.close()
+            except OSError:
+                pass
 
 
 def _probe_agents() -> tuple[dict[str, dict[str, Any]], list[str], list[dict[str, str]]]:
@@ -222,36 +401,86 @@ def _probe_agents() -> tuple[dict[str, dict[str, Any]], list[str], list[dict[str
 
 def _start_gateway(mode: str, agent: str, port: int, pid_file: Path, log_file: Path, quiet: bool = False) -> dict[str, Any]:
     tag = f"{mode}:{agent}" if agent else mode
-    if _health(port) and pid_file.is_file():
-        pid = pid_file.read_text(encoding="utf-8", errors="replace").strip()
-        if not quiet:
-            print(f"ARC ({tag}) 已在运行: http://127.0.0.1:{port}/")
-        return {"ok": True, "already_running": True, "pid": pid, "url": f"http://127.0.0.1:{port}/"}
+    host = _probe_host()
+
+    existing_pid = _read_pid(pid_file)
+    if existing_pid is not None and pid_alive(existing_pid) and _health(port, mode=mode, agent=agent, host=host):
+        is_gw, _ = _is_gateway_pid(existing_pid)
+        if is_gw is not False:
+            if not quiet:
+                print(f"ARC ({tag}) 已在运行: http://{host}:{port}/")
+            return {"ok": True, "already_running": True, "pid": str(existing_pid), "url": f"http://{host}:{port}/"}
 
     if pid_file.is_file():
-        try:
-            old_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            if pid_alive(old_pid):
+        old_pid = _read_pid(pid_file)
+        if old_pid is not None and pid_alive(old_pid):
+            is_gw, cmdline = _is_gateway_pid(old_pid)
+            if is_gw is True:
+                actual_port = _extract_port_from_cmdline(cmdline) or (port if mode == "multi" else 0)
                 kill_proc_tree(old_pid)
-        except Exception:
-            pass
-        pid_file.unlink(missing_ok=True)
+                _wait_stopped(old_pid, host, actual_port, timeout=5.0)
+                pid_file.unlink(missing_ok=True)
+            elif is_gw is False:
+                _append_log(log_file, f"PID {old_pid} 不属于 gateway.py，已跳过终止并清理过期 PID 文件: {cmdline}")
+                pid_file.unlink(missing_ok=True)
+            else:
+                msg = f"无法核验现有 PID {old_pid} 是否属于 gateway.py，已取消自动终止以防误杀"
+                _append_log(log_file, f"ARC ({tag}) {msg}")
+                if not quiet:
+                    print(f"ARC ({tag}) 启动失败: {msg}")
+                return {"ok": False, "error": msg, "log_file": str(log_file), "log_tail": _tail_log(log_file)}
+        else:
+            pid_file.unlink(missing_ok=True)
+
+    if tcp_port_open(host, port, timeout=0.25):
+        other = _health_info(port, host=host)
+        extra = ""
+        if other:
+            omode = other.get("mode") or "unknown"
+            oagent = other.get("single_agent") or ""
+            extra = f"（当前由另一 ARC 实例 {omode}{':' + oagent if oagent else ''} 占用）"
+        _append_log(log_file, f"ARC ({tag}) bind failed on {host}:{port}: Address already in use (WinError 10048 / port in use){extra}")
+        err_msg = f"端口 {port} 已被占用 (Address already in use){extra}"
+        if not quiet:
+            print(f"ARC ({tag}) 启动失败: {err_msg}")
+        return {
+            "ok": False,
+            "code": "port_in_use",
+            "error": err_msg,
+            "log_file": str(log_file),
+            "log_tail": _tail_log(log_file),
+        }
 
     py = _resolve_python(windowed=True)
     cmd = [py, "-X", "utf8", str(GATEWAY_PY), "--mode", mode, "--port", str(port)]
     if agent:
         cmd += ["--agent", agent]
-    _spawn_detached(cmd)
+    try:
+        spawned_pid = _spawn_detached(cmd, log_file=log_file)
+    except Exception as exc:
+        _append_log(log_file, f"ARC ({tag}) 启动拉起进程失败: {exc!r}")
+        if not quiet:
+            print(f"ARC ({tag}) 启动失败: {exc}")
+        return {"ok": False, "error": str(exc), "log_file": str(log_file), "log_tail": _tail_log(log_file)}
 
-    deadline = time.time() + 12.0
+    start_ts = time.time()
+    deadline = start_ts + 20.0
     while time.time() < deadline:
-        if _health(port):
-            pid = pid_file.read_text(encoding="utf-8").strip() if pid_file.is_file() else "?"
-            if not quiet:
-                print(f"ARC ({tag}) 启动成功 (PID {pid}): http://127.0.0.1:{port}/")
-            return {"ok": True, "already_running": False, "pid": pid, "url": f"http://127.0.0.1:{port}/"}
+        if _health(port, mode=mode, agent=agent, host=host):
+            pid_num = _read_pid(pid_file)
+            if pid_num is not None and pid_alive(pid_num):
+                if not quiet:
+                    print(f"ARC ({tag}) 启动成功 (PID {pid_num}): http://{host}:{port}/")
+                return {"ok": True, "already_running": False, "pid": str(pid_num), "url": f"http://{host}:{port}/"}
+        if spawned_pid is not None and (time.time() - start_ts) >= 2.0:
+            if not pid_alive(spawned_pid) and not pid_file.is_file() and not _health(port, mode=mode, agent=agent, host=host):
+                _append_log(log_file, f"ARC ({tag}) 进程提前退出 (pid={spawned_pid}, port={port}, py={py})")
+                if not quiet:
+                    print(f"ARC ({tag}) 启动失败（进程提前退出），请检查日志:", log_file)
+                return {"ok": False, "error": "进程提前退出", "log_file": str(log_file), "log_tail": _tail_log(log_file)}
         time.sleep(0.3)
 
+    _append_log(log_file, f"ARC ({tag}) 启动超时 (20s, port={port}, py={py})")
     if not quiet:
         print(f"ARC ({tag}) 启动超时，请检查日志:", log_file)
     return {"ok": False, "error": "启动超时", "log_file": str(log_file), "log_tail": _tail_log(log_file)}
@@ -262,32 +491,68 @@ def cmd_start(mode: str, agent: str, port: int, pid_file: Path, log_file: Path) 
     return 0 if res.get("ok") else 1
 
 
-def cmd_stop(pid_file: Path, tag: str, quiet: bool = False) -> int:
+def cmd_stop(
+    pid_file: Path,
+    tag: str,
+    quiet: bool = False,
+    *,
+    port: int = 0,
+    log_file: Path | None = None,
+) -> int:
     if not pid_file.is_file():
         if not quiet:
             print(f"ARC ({tag}) 未运行")
         return 0
-    try:
-        pid = int(pid_file.read_text(encoding="utf-8").strip())
-        if pid_alive(pid):
-            kill_proc_tree(pid)
-            if not quiet:
-                print(f"ARC ({tag}) 已停止 (PID {pid})")
-        elif not quiet:
-            print(f"ARC ({tag}) 进程已不在")
-    finally:
+
+    pid = _read_pid(pid_file)
+    if pid is None:
+        _append_log(log_file, f"ARC ({tag}) PID 文件无效或为空，已清理: {pid_file.name}")
+        if not quiet:
+            print(f"ARC ({tag}) PID 文件无效，已清理")
         pid_file.unlink(missing_ok=True)
+        return 0
+
+    if not pid_alive(pid):
+        if not quiet:
+            print(f"ARC ({tag}) 进程已不在")
+        pid_file.unlink(missing_ok=True)
+        return 0
+
+    is_gw, cmdline = _is_gateway_pid(pid)
+    if is_gw is False:
+        msg = f"ARC ({tag}) PID {pid} 不属于 gateway.py（可能已被系统复用），已跳过终止并清理过期 PID 文件"
+        _append_log(log_file, f"{msg}: {cmdline}")
+        if not quiet:
+            print(msg)
+        pid_file.unlink(missing_ok=True)
+        return 0
+    if is_gw is None:
+        msg = f"ARC ({tag}) 无法核验 PID {pid} 命令行，已跳过强制终止以防误杀"
+        _append_log(log_file, msg)
+        if not quiet:
+            print(msg)
+        return 1
+
+    kill_proc_tree(pid)
+    host = _probe_host()
+    wait_port = _extract_port_from_cmdline(cmdline) or (port if tag == "multi" else 0)
+    _wait_stopped(pid, host, wait_port, timeout=5.0)
+    pid_file.unlink(missing_ok=True)
+    if not quiet:
+        print(f"ARC ({tag}) 已停止 (PID {pid})")
     return 0
 
 
 def cmd_status(port: int, pid_file: Path, tag: str, mode: str, agent: str, as_json: bool = False) -> int:
     env = parse_env_file(ENV_FILE)
-    pid = pid_file.read_text(encoding="utf-8").strip() if pid_file.is_file() else "-"
-    alive = pid.isdigit() and pid_alive(int(pid))
-    healthy = _health(port)
+    pid_num = _read_pid(pid_file)
+    pid = str(pid_num) if pid_num is not None else "-"
+    alive = pid_num is not None and pid_alive(pid_num)
+    host = _probe_host(env)
+    healthy = _health(port, mode=mode, agent=agent, host=host)
     serve_path = _normalize_serve_path(env.get("ARC2_SERVE_PATH") or "/")
     ts_host = (env.get("ARC2_TAILSCALE_HOST") or detect_tailscale_host() or "").strip()
-    remote_url = f"https://{ts_host}{serve_path if serve_path != '/' else '/'}" if ts_host else ""
+    remote_url = _format_remote_url(ts_host, serve_path)
     if mode == "single" and agent:
         enabled = [agent]
     else:
@@ -355,7 +620,7 @@ def cmd_doctor(port: int, as_json: bool = False) -> int:
             "questions_for_user": [
                 f"要在工作台启用哪几个 Agent？（可直接采用检测到的已就绪 Agent，或指定 {','.join(VALID_AGENT_KEYS)} / all）",
                 "需要通过 Tailscale 远程访问，还是仅限本机 127.0.0.1 使用（--local-only）？",
-                "登录鉴权方式：仅用密码登录（程序自动生成强随机密码或自定义密码），还是在 Tailscale 远程访问时同时开启当前 Tailscale 账号免密直登（--trust-tailscale-self）？",
+                "登录鉴权方式：仅用密码登录（默认 admin / 123456，或由用户指定自定义密码），还是在 Tailscale 远程访问时同时开启当前 Tailscale 账号免密直登（--trust-tailscale-self）？",
             ],
         },
     }
@@ -386,7 +651,7 @@ def cmd_credentials(port: int, show_password: bool = False, as_json: bool = Fals
     ts_host = (env.get("ARC2_TAILSCALE_HOST") or detect_tailscale_host() or "").strip()
     serve_path = _normalize_serve_path(env.get("ARC2_SERVE_PATH") or "/")
     local_url = f"http://127.0.0.1:{port}/"
-    remote_url = f"https://{ts_host}{serve_path if serve_path != '/' else '/'}" if ts_host else ""
+    remote_url = _format_remote_url(ts_host, serve_path)
     primary = summary.get("primary") or {}
     trusted_ts = _parse_trusted_tailscale_users(env.get("ARC2_TRUST_TAILSCALE_USER") or "")
 
@@ -468,11 +733,44 @@ def _configure_tailscale_serve(
         kw["creationflags"] = CREATE_NO_WINDOW
 
     if reset_serve:
-        subprocess.run([ts_bin, "serve", "reset"], **kw)
+        try:
+            rr = subprocess.run([ts_bin, "serve", "reset"], **kw)
+            if rr.returncode != 0:
+                reset_err = f"{rr.stdout or ''}\n{rr.stderr or ''}".strip() or f"exit={rr.returncode}"
+                if not quiet:
+                    print(f"Tailscale serve reset 失败: {reset_err}")
+                out_reset: dict[str, Any] = {
+                    "ok": False,
+                    "status": "tailscale_serve_failed",
+                    "mapped": [],
+                    "errors": [f"reset: {reset_err}"],
+                    "host": ts["host"],
+                }
+                if any(tok in reset_err.lower() for tok in ("access denied", "permission", "operator")):
+                    out_reset["hint"] = "Linux/macOS 若提示权限不足，请先执行 sudo tailscale set --operator=$USER 后再重跑同一条 onboard 命令。"
+                return out_reset
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            err_msg = f"reset: 执行 tailscale serve reset 异常 ({exc})"
+            if not quiet:
+                print(err_msg)
+            return {
+                "ok": False,
+                "status": "tailscale_serve_failed",
+                "mapped": [],
+                "errors": [err_msg],
+                "host": ts["host"],
+            }
     mapped: list[str] = []
     errors: list[str] = []
     for route in routes:
-        r = subprocess.run([ts_bin, "serve", "--bg", "--https=443", f"--set-path={route}", target], **kw)
+        try:
+            r = subprocess.run([ts_bin, "serve", "--bg", "--https=443", f"--set-path={route}", target], **kw)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            err = f"执行 tailscale serve 异常 ({exc})"
+            errors.append(f"{route}: {err}")
+            if not quiet:
+                print(f"Tailscale 映射 {route} 失败: {err}")
+            continue
         combined = f"{r.stdout or ''}\n{r.stderr or ''}".strip()
         m = re.search(r"https://login\.tailscale\.com/f/serve[^\s\"'<>]*", combined)
         if m or "Serve is not enabled" in combined:
@@ -576,11 +874,16 @@ def _run_verify(port: int, local_only: bool = False) -> dict[str, Any]:
             kw: dict[str, Any] = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace", "timeout": 10}
             if os.name == "nt":
                 kw["creationflags"] = CREATE_NO_WINDOW
-            r = subprocess.run([ts["bin"], "serve", "status"], **kw)
-            ts_ok = r.returncode == 0 and f"127.0.0.1:{port}" in (r.stdout or "")
-            checks["tailscale_serve"] = {"ok": ts_ok, "host": ts["host"]}
-            if not ts_ok:
-                diagnostics.append(f"Tailscale Serve 未映射到 http://127.0.0.1:{port}")
+            try:
+                r = subprocess.run([ts["bin"], "serve", "status"], **kw)
+                stdout = r.stdout or ""
+                ts_ok = r.returncode == 0 and bool(re.search(rf"127\.0\.0\.1:{port}(?:\D|$)", stdout))
+                checks["tailscale_serve"] = {"ok": ts_ok, "host": ts["host"]}
+                if not ts_ok:
+                    diagnostics.append(f"Tailscale Serve 未映射到 http://127.0.0.1:{port}")
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                checks["tailscale_serve"] = {"ok": False, "host": ts["host"], "error": str(exc)}
+                diagnostics.append(f"检查 Tailscale Serve 状态失败: {exc}")
 
     return {"ok": len(diagnostics) == 0, "port": port, "checks": checks, "diagnostics": diagnostics}
 
@@ -717,8 +1020,16 @@ def cmd_onboard(
     upsert_env_kv(ENV_FILE, updates)
     load_credentials(ENV_FILE)
 
-    cmd_stop(pid_file, f"{mode}:{agent}" if agent else mode, quiet=as_json)
-    time.sleep(0.3)
+    stop_rc = cmd_stop(pid_file, f"{mode}:{agent}" if agent else mode, quiet=as_json, port=port, log_file=log_file)
+    if stop_rc != 0:
+        err_start = {"ok": False, "error": "停止旧网关失败，请检查 PID 状态或日志", "log_file": str(log_file), "log_tail": _tail_log(log_file)}
+        out = {"status": "start_failed", "start": err_start}
+        if as_json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print("停止旧网关失败:", err_start)
+        return 1
+    time.sleep(0.2)
     start_res = _start_gateway(mode, agent, port, pid_file, log_file, quiet=as_json)
     if not start_res.get("ok"):
         out = {"status": "start_failed", "start": start_res}
@@ -758,7 +1069,7 @@ def cmd_onboard(
 
     local_url = f"http://127.0.0.1:{port}/"
     ts_host = str(ts_res.get("host") or ts_info.get("host") or "").strip()
-    remote_url = f"https://{ts_host}{eff_serve_path if eff_serve_path != '/' else '/'}" if (not local_only and ts_host) else ""
+    remote_url = _format_remote_url(ts_host, eff_serve_path) if (not local_only and ts_host) else ""
     active_agents = [agent] if (mode == "single" and agent) else chosen
 
     lines = [
@@ -836,10 +1147,11 @@ def main() -> int:
     if args.action == "start":
         return cmd_start(mode, agent, port, pid_file, log_file)
     if args.action == "stop":
-        return cmd_stop(pid_file, tag)
+        return cmd_stop(pid_file, tag, port=port, log_file=log_file)
     if args.action == "restart":
-        cmd_stop(pid_file, tag)
-        time.sleep(0.4)
+        if cmd_stop(pid_file, tag, port=port, log_file=log_file) != 0:
+            return 1
+        time.sleep(0.2)
         return cmd_start(mode, agent, port, pid_file, log_file)
     if args.action == "doctor":
         return cmd_doctor(port, as_json=args.json)

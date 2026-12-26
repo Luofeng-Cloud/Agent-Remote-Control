@@ -1,16 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from 'react';
-import { ArrowUp, FileText, Paperclip, Pause, Play, Square, Undo2, X } from 'lucide-react';
+import { ArrowUp, FileText, GitFork, Paperclip, Pause, Play, Square, Undo2, X } from 'lucide-react';
 import type {
   AgentId,
   AgentMeta,
   EffortOption,
+  ForkContextPayload,
   ModelGroup,
   PendingAttachment,
   QueuedMessage,
   SessionQueueState,
   WorkspaceOption,
 } from '../types';
-import { api, buildFileUrl } from '../lib/api';
+import { api, buildFileUrl, UnauthorizedError } from '../lib/api';
 import { isMobileViewport, isTouchPrimaryDevice } from '../lib/iosViewport';
 
 export interface RestoreDraftPayload {
@@ -36,6 +37,8 @@ interface ComposerProps {
   selectedWorkspace: string;
   queue: SessionQueueState;
   restoreDraft: RestoreDraftPayload | null;
+  forkContext?: ForkContextPayload | null;
+  onClearForkContext?: () => void;
   onModelChange: (m: string) => void;
   onEffortChange: (e: string) => void;
   onPermissionChange: (p: string) => void;
@@ -93,6 +96,8 @@ export function Composer({
   selectedWorkspace,
   queue,
   restoreDraft,
+  forkContext = null,
+  onClearForkContext,
   onModelChange,
   onEffortChange,
   onPermissionChange,
@@ -114,8 +119,8 @@ export function Composer({
 }: ComposerProps) {
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
-  const [uploading, setUploading] = useState(false);
-  const [sending, setSending] = useState(false);
+  const [uploadingState, setUploadingState] = useState<{ key: string; seq: number } | null>(null);
+  const [sendingState, setSendingState] = useState<{ key: string; seq: number } | null>(null);
   const [errMsg, setErrMsg] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
@@ -125,6 +130,11 @@ export function Composer({
   const textRef = useRef(text);
   textRef.current = text;
   const lastRestoreSeqRef = useRef(0);
+  const uploadSeqRef = useRef(0);
+  const sendSeqRef = useRef(0);
+
+  const uploading = uploadingState?.key === draftKey;
+  const sending = sendingState?.key === draftKey;
 
   const canUploadFile = agent?.capabilities.upload_file !== false;
   const canUploadImage = agent?.capabilities.upload_image !== false;
@@ -158,6 +168,18 @@ export function Composer({
     return labels;
   }, [workspaces]);
 
+  const resizeTextarea = (el: HTMLTextAreaElement | null) => {
+    if (!el) return;
+    const maxH = isMobileViewport() ? 112 : 180;
+    const prevScrollTop = el.scrollTop;
+    el.style.height = 'auto';
+    const nextH = Math.min(el.scrollHeight, maxH);
+    el.style.height = `${nextH}px`;
+    if (el.scrollHeight > maxH) {
+      el.scrollTop = prevScrollTop;
+    }
+  };
+
   // Per-session draft isolation & persistence
   useEffect(() => {
     const key = draftKeyRef.current;
@@ -166,11 +188,7 @@ export function Composer({
     setAttachments([]);
     setErrMsg('');
     window.requestAnimationFrame(() => {
-      const ta = taRef.current;
-      if (ta) {
-        ta.style.height = 'auto';
-        ta.style.height = `${Math.min(ta.scrollHeight, 180)}px`;
-      }
+      resizeTextarea(taRef.current);
     });
   }, [agentId, sessionId]);
 
@@ -219,8 +237,7 @@ export function Composer({
       const ta = taRef.current;
       if (!ta) return;
       ta.focus();
-      ta.style.height = 'auto';
-      ta.style.height = `${Math.min(ta.scrollHeight, 180)}px`;
+      resizeTextarea(ta);
       const end = ta.value.length;
       try {
         ta.setSelectionRange(end, end);
@@ -229,12 +246,6 @@ export function Composer({
       }
     });
   }, [restoreDraft, canUploadFile, canUploadImage]);
-
-  const resizeTextarea = (el: HTMLTextAreaElement | null) => {
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
-  };
 
   const handleUploadFiles = async (fileList: FileList | File[]) => {
     const arr = Array.from(fileList);
@@ -246,7 +257,8 @@ export function Composer({
       }
       return;
     }
-    setUploading(true);
+    const seq = ++uploadSeqRef.current;
+    setUploadingState({ key: originKey, seq });
     setErrMsg('');
     try {
       let hasImage = attachments.some((a) => a.is_image);
@@ -288,11 +300,12 @@ export function Composer({
         setErrMsg('单条消息最多同时附加 1 张图片和 1 个文件，多余附件已跳过');
       }
     } catch (err) {
+      if (err instanceof UnauthorizedError) return;
       if (draftKeyRef.current === originKey) {
         setErrMsg(err instanceof Error ? err.message : '上传失败');
       }
     } finally {
-      setUploading(false);
+      setUploadingState((cur) => (cur && cur.seq === seq ? null : cur));
     }
   };
 
@@ -308,7 +321,8 @@ export function Composer({
     const originKey = draftKeyRef.current;
     const prevText = text;
     const prevAtts = attachments;
-    setSending(true);
+    const seq = ++sendSeqRef.current;
+    setSendingState({ key: originKey, seq });
     setErrMsg('');
     setText('');
     setAttachments([]);
@@ -329,7 +343,7 @@ export function Composer({
         setErrMsg(err instanceof Error ? err.message : '加入队列失败');
       }
     } finally {
-      setSending(false);
+      setSendingState((cur) => (cur && cur.seq === seq ? null : cur));
     }
   };
 
@@ -345,7 +359,8 @@ export function Composer({
     const originKey = draftKeyRef.current;
     const prevText = text;
     const prevAtts = attachments;
-    setSending(true);
+    const seq = ++sendSeqRef.current;
+    setSendingState({ key: originKey, seq });
     setErrMsg('');
     setText('');
     setAttachments([]);
@@ -368,12 +383,12 @@ export function Composer({
         setErrMsg(err instanceof Error ? err.message : '发送失败');
       }
     } finally {
-      setSending(false);
+      setSendingState((cur) => (cur && cur.seq === seq ? null : cur));
     }
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     const touchLike = isMobileViewport() || isTouchPrimaryDevice();
     if (touchLike) {
       if (e.metaKey || e.ctrlKey) {
@@ -462,6 +477,8 @@ export function Composer({
                       {label}
                       {item.text && item.image_name ? <em className="queue-att-tag"> · 图</em> : null}
                       {item.text && item.file_name ? <em className="queue-att-tag"> · 文件</em> : null}
+                    </span>
+                    <div className="queue-row-actions">
                       {idx > 0 ? (
                         <button
                           type="button"
@@ -473,8 +490,6 @@ export function Composer({
                           置顶
                         </button>
                       ) : null}
-                    </span>
-                    <div className="queue-row-actions">
                       <button
                         type="button"
                         className="queue-act-btn"
@@ -507,6 +522,26 @@ export function Composer({
                 );
               })}
             </div>
+          </div>
+        ) : null}
+
+        {isNewSession && forkContext ? (
+          <div className="fork-context-bar">
+            <GitFork size={13} aria-hidden="true" />
+            <span className="fork-context-text">
+              分支自「{forkContext.sourceTitle}」· 已附带前 {forkContext.turnCount} 轮上下文
+            </span>
+            {onClearForkContext ? (
+              <button
+                type="button"
+                className="fork-context-close"
+                title="清除分支上下文"
+                aria-label="清除分支上下文"
+                onClick={onClearForkContext}
+              >
+                <X size={13} />
+              </button>
+            ) : null}
           </div>
         ) : null}
 
@@ -713,7 +748,7 @@ export function Composer({
                     : '发送'
                 }
                 aria-label={shouldQueue ? '加入待发队列' : '发送'}
-                disabled={sending || uploading || !hasInput}
+                disabled={sending || uploading || !hasInput || (isNewSession && isRunning)}
                 onClick={() => void submit()}
               >
                 {shouldQueue && queuedCount > 0 ? (

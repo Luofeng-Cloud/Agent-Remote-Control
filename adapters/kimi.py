@@ -20,20 +20,24 @@ try:
 except ImportError:
     tomllib = None  # type: ignore[assignment]
 
-from .base import BaseAdapter, stat_sig
+from .base import BaseAdapter, is_live_already_persisted, stat_sig
 from shared.events import EVENT_BUS
 from shared.files import register_allowed_files
 from shared.paths import build_file_entry, extract_files_from_value, extract_paths_from_text
 from shared.proc import (
     atomic_write_json,
     close_proc_pipes,
+    drain_stream_bounded,
     kill_proc_tree,
     parse_env_file,
     parse_extra_roots,
+    parse_ts,
     popen_extra_kwargs,
     prune_dict_fifo,
     prune_jobs_dict,
     read_json_safe,
+    resolve_cli_cmd,
+    validate_model_id,
 )
 from shared.rewind import atomic_write_lines, backup_file
 
@@ -99,17 +103,23 @@ def _kimi_homes() -> list[Path]:
 
 
 def _kimi_cmd() -> list[str]:
+    node_cfg = _cfg("NODE_BIN", "").strip()
     env_bin = _cfg("KIMI_BIN", "").strip()
     if env_bin:
         p = Path(env_bin).expanduser()
         if p.is_file():
-            if p.suffix.lower() in (".js", ".cjs", ".mjs"):
-                return [shutil.which("node") or "node", str(p)]
+            suf = p.suffix.lower()
+            if suf in (".js", ".cjs", ".mjs"):
+                return [node_cfg or shutil.which("node") or "node", str(p)]
+            if suf in (".cmd", ".bat") and os.name == "nt":
+                return resolve_cli_cmd(str(p), node_cfg)
             return [str(p)]
 
     for exe_cand in ("kimi", "kimi.exe", "kimi.cmd"):
         w = shutil.which(exe_cand)
         if w:
+            if w.lower().endswith((".cmd", ".bat")) and os.name == "nt":
+                return resolve_cli_cmd(w, node_cfg)
             return [w]
 
     exe_name = "kimi.exe" if os.name == "nt" else "kimi"
@@ -134,8 +144,11 @@ def _kimi_cmd() -> list[str]:
 
     for c in cands:
         if c.is_file():
-            if c.suffix.lower() in (".js", ".cjs", ".mjs"):
-                return [shutil.which("node") or "node", str(c)]
+            suf = c.suffix.lower()
+            if suf in (".js", ".cjs", ".mjs"):
+                return [node_cfg or shutil.which("node") or "node", str(c)]
+            if suf in (".cmd", ".bat") and os.name == "nt":
+                return resolve_cli_cmd(str(c), node_cfg)
             return [str(c)]
     return ["kimi"]
 
@@ -227,14 +240,7 @@ def _check_kimi_auth(cmd: list[str], ttl: float = 30.0) -> tuple[bool, str]:
 
 
 def _parse_ts(val: Any) -> float:
-    if isinstance(val, (int, float)):
-        return float(val) / 1000.0 if val > 1e12 else float(val)
-    if not isinstance(val, str) or not val:
-        return 0.0
-    try:
-        return datetime.fromisoformat(val.replace("Z", "+00:00")).timestamp()
-    except Exception:
-        return 0.0
+    return parse_ts(val)
 
 
 def _work_dir_hash_map(homes: list[Path]) -> dict[str, str]:
@@ -308,9 +314,10 @@ def _extract_parts_text_and_think(
 
     for blk in content:
         if isinstance(blk, str):
-            if blk:
-                texts.append(blk)
-                for p in extract_paths_from_text(blk):
+            t = _strip_system_reminders(blk)
+            if t:
+                texts.append(t)
+                for p in extract_paths_from_text(t):
                     _add_p(p)
             continue
         if not isinstance(blk, dict):
@@ -345,8 +352,9 @@ def _extract_parts_text_and_think(
             rstr = rc if isinstance(rc, str) else json.dumps(rc, ensure_ascii=False) if rc is not None else ""
             if rstr:
                 t_outs.append({"content": rstr, "is_error": bool(blk.get("is_error"))})
-                for p in extract_paths_from_text(rstr):
-                    _add_p(p)
+                t_paths = extract_paths_from_text(rstr)
+                if t_paths:
+                    _register_file_entries(t_paths)
     return texts, thinks
 
 
@@ -732,7 +740,10 @@ class KimiAdapter(BaseAdapter):
 
     def active_session_ids(self) -> set[str]:
         with _JOBS_LOCK:
-            return set(_SESSION_JOB.keys())
+            return {sid for sid in _SESSION_JOB.keys() if not sid.startswith("pending_")}
+
+    def default_cwd(self) -> str:
+        return _default_cwd()
 
     def capabilities(self) -> dict[str, Any]:
         return {
@@ -752,6 +763,8 @@ class KimiAdapter(BaseAdapter):
         cmd = _kimi_cmd()
         cmd0 = cmd[0]
         cli_ok = Path(cmd0).is_file() or bool(shutil.which(cmd0))
+        if cli_ok and len(cmd) > 1 and ("/" in cmd[1] or "\\" in cmd[1]):
+            cli_ok = Path(cmd[1]).is_file()
         sessions_ok = any((h / "sessions").is_dir() for h in _kimi_homes())
         if not cli_ok:
             return {"ok": False, "cli": False, "logged_in": False, "sessions_dir": sessions_ok, "error": "未检测到 Kimi Code CLI"}
@@ -913,10 +926,13 @@ class KimiAdapter(BaseAdapter):
         homes = _kimi_homes()
         hash_map = _work_dir_hash_map(homes)
         ov = self._load_meta().get(sid) or {}
+        with _JOBS_LOCK:
+            active_jid = _SESSION_JOB.get(sid)
+        live = _LIVE_BUFFERS.get(sid)
         sdir = self._find_session_dir(sid)
         if sdir:
             m_info, msgs = _parse_session_dir(sdir, hash_map)
-        elif ov:
+        elif ov or active_jid or live:
             m_info = {
                 "id": sid,
                 "cwd": ov.get("cwd") or _default_cwd(),
@@ -931,34 +947,18 @@ class KimiAdapter(BaseAdapter):
 
         out_msgs = list(msgs)
         total_user_turns = sum(1 for m in msgs if m.get("role") == "user")
-        live = _LIVE_BUFFERS.get(sid)
         if live and (live.get("content") or live.get("reasoning")):
             live_content = str(live.get("content") or "").strip()
             live_reason = str(live.get("reasoning") or "").strip()
-            if live_content or live_reason:
-                already_persisted = False
-                for m in reversed(out_msgs):
-                    if m.get("role") == "user":
-                        break
-                    if m.get("role") == "assistant":
-                        mc = str(m.get("content") or "").strip()
-                        mr = str(m.get("reasoning") or "").strip()
-                        if (not live_content or live_content in mc or mc in live_content) and (
-                            not live_reason or live_reason in mr or mr in live_reason
-                        ):
-                            already_persisted = True
-                        break
-                if not already_persisted:
-                    out_msgs.append({
-                        "id": len(out_msgs) + 1,
-                        "role": "assistant",
-                        "content": live.get("content") or "",
-                        "reasoning": live.get("reasoning") or None,
-                        "streaming": True,
-                        "files": [],
-                    })
-        with _JOBS_LOCK:
-            active_jid = _SESSION_JOB.get(sid)
+            if (live_content or live_reason) and not is_live_already_persisted(out_msgs, live_content, live_reason):
+                out_msgs.append({
+                    "id": len(out_msgs) + 1,
+                    "role": "assistant",
+                    "content": live.get("content") or "",
+                    "reasoning": live.get("reasoning") or None,
+                    "streaming": True,
+                    "files": [],
+                })
         sliced_msgs = out_msgs[-250:]
         visible_users = sum(1 for m in sliced_msgs if m.get("role") == "user")
         user_turn_offset = max(0, total_user_turns - visible_users)
@@ -1014,18 +1014,29 @@ class KimiAdapter(BaseAdapter):
                 if k not in seen:
                     seen.add(k)
                     cands.append(fp)
-        restored_text: str | None = None
-        touched: list[Path] = []
-        applied: list[tuple[Path, Path]] = []
+        plans: list[tuple[Path, list[str], int, str]] = []
+        unmatched: list[Path] = []
         for fp in cands:
             try:
                 lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
                 continue
+            if not any(ln.strip() for ln in lines):
+                continue
             found = _find_kimi_turn_cut(lines, target_turn)
             if not found:
+                unmatched.append(fp)
                 continue
             cut_line, text_val = found
+            plans.append((fp, lines, cut_line, text_val))
+        if not plans:
+            return 404, {"error": "未找到对应的用户消息"}
+        if any(p.name == "context.jsonl" for p in unmatched):
+            return 409, {"error": "会话上下文文件（context.jsonl）与记录轮次不一致，为避免上下文错位已中止撤回"}
+        restored_text: str | None = None
+        touched: list[Path] = []
+        applied: list[tuple[Path, Path]] = []
+        for fp, lines, cut_line, text_val in plans:
             bak = backup_file("kimi", sid, fp, label=f"_{fp.stem}")
             if bak is None:
                 for prev_fp, prev_bak in reversed(applied):
@@ -1047,8 +1058,6 @@ class KimiAdapter(BaseAdapter):
             touched.append(fp)
             if restored_text is None:
                 restored_text = text_val
-        if not touched:
-            return 404, {"error": "未找到对应的用户消息"}
         with _CACHE_LOCK:
             for ck in list(_SESSION_CACHE.keys()):
                 if ck == str(sdir) or ck.startswith(f"{sdir}:"):
@@ -1098,36 +1107,36 @@ class KimiAdapter(BaseAdapter):
     ) -> None:
         started_ts = time.time()
         meta = self._load_meta().get(session_id) or {}
-        run_cwd = cwd or meta.get("cwd") or _default_cwd()
+        sess_info: dict[str, Any] = {}
+        if not is_new and session_id and (not meta.get("cwd") or not meta.get("model")):
+            sdir = self._find_session_dir(session_id)
+            if sdir is not None:
+                sess_info, _ = _parse_session_dir(sdir, _work_dir_hash_map(_kimi_homes()))
+        run_cwd = cwd or meta.get("cwd") or sess_info.get("cwd") or _default_cwd()
         if not os.path.isdir(run_cwd):
             run_cwd = _default_cwd()
-        run_model = (model or meta.get("model") or _cfg("KIMI_DEFAULT_MODEL", "")).strip()
+        run_model = (model or meta.get("model") or sess_info.get("model") or _cfg("KIMI_DEFAULT_MODEL", "")).strip()
         run_perm = self._normalize_perm(perm_mode or meta.get("permission_mode") or _cfg("KIMI_PERMISSION_MODE", "default"))
+
+        before_sids: set[str] = set()
+        if is_new:
+            before_sids = {d.name for d in self._iter_session_dirs()}
 
         target_sid = session_id
         with _JOBS_LOCK:
             _JOBS[job_id]["session_id"] = None if is_new else target_sid
             _SESSION_JOB[target_sid] = job_id
 
-        if is_new and not target_sid.startswith("pending_"):
-            self._update_meta(
-                target_sid,
-                cwd=run_cwd,
-                model=run_model or "kimi-k3.1-pro",
-                permission_mode=run_perm,
-                updated_at=started_ts,
-                title=(text.splitlines()[0][:50] if text else "Kimi 新对话"),
-            )
-
         sess_chan = f"session:kimi:{target_sid}"
-        EVENT_BUS.publish("global", "session_status", {
-            "agent": "kimi",
-            "session_id": target_sid,
-            "job_id": job_id,
-            "status": "running",
-            "title": (text.splitlines()[0][:50] if is_new and text else None),
-        })
-        EVENT_BUS.publish(sess_chan, "status", {"status": "running", "job_id": job_id, "session_id": target_sid})
+        if not target_sid.startswith("pending_"):
+            EVENT_BUS.publish("global", "session_status", {
+                "agent": "kimi",
+                "session_id": target_sid,
+                "job_id": job_id,
+                "status": "running",
+                "title": (text.splitlines()[0][:50] if is_new and text else None),
+            })
+            EVENT_BUS.publish(sess_chan, "status", {"status": "running", "job_id": job_id, "session_id": target_sid})
 
         parts: list[str] = []
         if image and os.path.isfile(image):
@@ -1171,6 +1180,16 @@ class KimiAdapter(BaseAdapter):
                 if job_id in _JOBS:
                     _JOBS[job_id]["session_id"] = new_sid
             self._migrate_meta(old_sid, new_sid)
+            if is_new:
+                meta_kw: dict[str, Any] = {
+                    "cwd": run_cwd,
+                    "model": run_model or "kimi-k3.1-pro",
+                    "permission_mode": run_perm,
+                    "updated_at": time.time(),
+                }
+                if text:
+                    meta_kw["title"] = text.splitlines()[0][:50]
+                self._update_meta(new_sid, **meta_kw)
             target_sid = new_sid
             sess_chan = f"session:kimi:{target_sid}"
             EVENT_BUS.publish("global", "session_status", {
@@ -1178,7 +1197,9 @@ class KimiAdapter(BaseAdapter):
                 "session_id": target_sid,
                 "job_id": job_id,
                 "status": "running",
+                "title": (text.splitlines()[0][:50] if is_new and text else None),
             })
+            EVENT_BUS.publish(sess_chan, "status", {"status": "running", "job_id": job_id, "session_id": target_sid})
 
         try:
             with _JOBS_LOCK:
@@ -1205,20 +1226,19 @@ class KimiAdapter(BaseAdapter):
                     _JOBS[job_id]["status"] = "done"
                 return
 
-            timer = threading.Timer(timeout_sec, lambda: kill_proc_tree(proc.pid))
+            timed_out = False
+
+            def _on_timeout() -> None:
+                nonlocal timed_out
+                timed_out = True
+                if proc is not None:
+                    kill_proc_tree(proc.pid)
+
+            timer = threading.Timer(timeout_sec, _on_timeout)
             timer.daemon = True
             timer.start()
 
-            err_lines: list[str] = []
-
-            def _drain() -> None:
-                if proc.stderr:
-                    for rl in iter(proc.stderr.readline, b""):
-                        s_err = rl.decode("utf-8", "replace").strip()
-                        if s_err:
-                            err_lines.append(s_err)
-
-            threading.Thread(target=_drain, daemon=True).start()
+            err_lines, err_thread = drain_stream_bounded(proc.stderr, maxlen=60)
 
             def _emit_text(chunk: str) -> None:
                 if not chunk:
@@ -1316,12 +1336,17 @@ class KimiAdapter(BaseAdapter):
             if aborted_now and proc.poll() is None:
                 kill_proc_tree(proc.pid)
             rc = proc.wait()
+            err_thread.join(timeout=1.0)
 
             if is_new and target_sid.startswith("pending_"):
                 homes = _kimi_homes()
                 hash_map = _work_dir_hash_map(homes)
+                with _JOBS_LOCK:
+                    busy_sids = set(_SESSION_JOB.keys())
                 best_sid = ""
                 for sdir in self._iter_session_dirs()[:20]:
+                    if sdir.name in before_sids or sdir.name in busy_sids:
+                        continue
                     state_f, trans_f = _session_files(sdir)
                     mt = 0.0
                     for f in (trans_f, state_f):
@@ -1346,47 +1371,57 @@ class KimiAdapter(BaseAdapter):
                 if aborted:
                     _JOBS[job_id]["status"] = "done"
                     final_status = "aborted"
+                elif timed_out:
+                    _JOBS[job_id]["status"] = "error"
+                    final_error = f"回合超时（>{timeout_sec} 秒）"
+                    _JOBS[job_id]["error"] = final_error
+                    final_status = "error"
                 elif rc != 0:
                     _JOBS[job_id]["status"] = "error"
-                    final_error = "\n".join(err_lines[-10:]) or f"Kimi 退出码 {rc}"
+                    final_error = "\n".join(list(err_lines)[-10:]) or f"Kimi 退出码 {rc}"
                     _JOBS[job_id]["error"] = final_error
                     final_status = "error"
                 else:
                     _JOBS[job_id]["status"] = "done"
             if not target_sid.startswith("pending_"):
                 self._update_meta(target_sid, updated_at=time.time())
-            EVENT_BUS.publish(sess_chan, "done" if final_status != "error" else "error", {
-                "status": final_status,
-                "error": final_error,
-                "session_id": target_sid,
-            })
+                EVENT_BUS.publish(sess_chan, "done" if final_status != "error" else "error", {
+                    "status": final_status,
+                    "error": final_error,
+                    "session_id": target_sid,
+                })
         except Exception as exc:
             with _JOBS_LOCK:
                 _JOBS[job_id]["status"] = "error"
                 _JOBS[job_id]["error"] = f"执行异常：{exc}"
-            EVENT_BUS.publish(sess_chan, "error", {"status": "error", "error": f"执行异常：{exc}", "session_id": target_sid})
+            if not target_sid.startswith("pending_"):
+                EVENT_BUS.publish(sess_chan, "error", {"status": "error", "error": f"执行异常：{exc}", "session_id": target_sid})
         finally:
             if timer:
                 timer.cancel()
             close_proc_pipes(proc)
             _LIVE_BUFFERS.pop(target_sid, None)
             end_status = "idle"
+            end_error = None
             with _JOBS_LOCK:
                 j = _JOBS.get(job_id) or {}
                 j["ended_at"] = time.time()
                 j["pid"] = None
                 if j.get("status") == "error":
                     end_status = "error"
+                    end_error = j.get("error")
                 if _SESSION_JOB.get(target_sid) == job_id:
                     _SESSION_JOB.pop(target_sid, None)
                 if _SESSION_JOB.get(session_id) == job_id:
                     _SESSION_JOB.pop(session_id, None)
-            EVENT_BUS.publish("global", "session_status", {
-                "agent": "kimi",
-                "session_id": target_sid,
-                "job_id": job_id,
-                "status": end_status,
-            })
+            if not target_sid.startswith("pending_"):
+                EVENT_BUS.publish("global", "session_status", {
+                    "agent": "kimi",
+                    "session_id": target_sid,
+                    "job_id": job_id,
+                    "status": end_status,
+                    **({"error": end_error} if end_status == "error" and end_error else {}),
+                })
 
     def _enqueue(self, sid: str, text: str, is_new: bool = False, **kw: Any) -> tuple[int, dict[str, Any]]:
         with _JOBS_LOCK:
@@ -1415,6 +1450,10 @@ class KimiAdapter(BaseAdapter):
         file_path = str(body.get("file") or "").strip()
         if not text and not image and not file_path:
             return 400, {"error": "消息不能为空"}
+        try:
+            model = validate_model_id(str(body.get("model") or "")) or None
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         return self._enqueue(
             f"pending_{secrets.token_hex(6)}",
             text,
@@ -1422,7 +1461,7 @@ class KimiAdapter(BaseAdapter):
             cwd=str(body.get("cwd") or "").strip() or None,
             image=image,
             file_path=file_path,
-            model=str(body.get("model") or "").strip() or None,
+            model=model,
             perm_mode=str(body.get("permission_mode") or "").strip(),
         )
 
@@ -1432,12 +1471,18 @@ class KimiAdapter(BaseAdapter):
         file_path = str(body.get("file") or "").strip()
         if not text and not image and not file_path:
             return 400, {"error": "消息不能为空"}
+        try:
+            model = validate_model_id(str(body.get("model") or "")) or None
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         return self._enqueue(
             sid,
             text,
             is_new=False,
+            cwd=str(body.get("cwd") or "").strip() or None,
             image=image,
             file_path=file_path,
+            model=model,
             perm_mode=str(body.get("permission_mode") or "").strip(),
         )
 
@@ -1482,7 +1527,10 @@ class KimiAdapter(BaseAdapter):
         return 200, {"ok": True, "pinned": pinned}
 
     def switch_model(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        model = str(body.get("model") or "").strip()
+        try:
+            model = validate_model_id(str(body.get("model") or ""))
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         if not model:
             return 400, {"error": "模型不能为空"}
         self._update_meta(sid, model=model)

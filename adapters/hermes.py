@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from contextlib import closing
 import json
 import os
@@ -10,6 +11,7 @@ import secrets
 import shutil
 import sqlite3
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -17,7 +19,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from .base import BaseAdapter, sqlite_sig, stat_sig
+from .base import BaseAdapter, is_live_already_persisted, sqlite_sig, stat_sig
 from shared.events import EVENT_BUS
 from shared.files import register_allowed_files
 from shared.paths import build_file_entry, extract_files_from_value, extract_paths_from_text
@@ -29,6 +31,7 @@ from shared.proc import (
     prune_dict_fifo,
     prune_jobs_dict,
     sqlite_ro_uri,
+    validate_model_id,
 )
 from shared.rewind import backup_json
 
@@ -160,7 +163,7 @@ def _snappy_dec(data: bytes) -> bytes:
     return bytes(out)
 
 
-def _ldb_entries(path: Path) -> dict[bytes, tuple[int, bytes]]:
+def _ldb_entries(path: Path) -> dict[bytes, tuple[int, bytes | None]]:
     data = path.read_bytes()
     if len(data) < 48:
         return {}
@@ -200,7 +203,7 @@ def _ldb_entries(path: Path) -> dict[bytes, tuple[int, bytes]]:
             prev = key
         return out
 
-    result: dict[bytes, tuple[int, bytes]] = {}
+    result: dict[bytes, tuple[int, bytes | None]] = {}
     try:
         idx = read_block(io, isz)
         for _, handle in parse_block(idx):
@@ -212,46 +215,53 @@ def _ldb_entries(path: Path) -> dict[bytes, tuple[int, bytes]]:
                 user, tail = k[:-8], k[-8:]
                 packed = struct.unpack("<Q", tail)[0]
                 seq, typ = packed >> 8, packed & 0xFF
-                if typ == 1:
+                if typ in (0, 1):
                     old = result.get(user)
                     if old is None or seq >= old[0]:
-                        result[user] = (seq, v)
+                        result[user] = (seq, v if typ == 1 else None)
     except Exception:
         pass
     return result
 
 
-def _ldb_log_entries(path: Path) -> dict[bytes, tuple[int, bytes]]:
+def _ldb_log_entries(path: Path) -> dict[bytes, tuple[int, bytes | None]]:
     data = path.read_bytes()
     block_sz = 32768
-    result: dict[bytes, tuple[int, bytes]] = {}
+    result: dict[bytes, tuple[int, bytes | None]] = {}
     pos, frag = 0, b""
 
     def eat_batch(rec: bytes) -> None:
         if len(rec) < 12:
             return
+        base_seq = struct.unpack("<Q", rec[0:8])[0]
         cnt = struct.unpack("<I", rec[8:12])[0]
         i = 12
-        for _ in range(cnt):
+        for entry_idx in range(cnt):
             if i >= len(rec):
                 return
             typ = rec[i]
             i += 1
             try:
                 klen, i = _varint(rec, i)
+                if i + klen > len(rec):
+                    return
                 key = rec[i:i + klen]
                 i += klen
-                vlen, i = _varint(rec, i)
-                val = rec[i:i + vlen]
-                i += vlen
+                val: bytes | None = None
+                if typ == 1:
+                    vlen, i = _varint(rec, i)
+                    if i + vlen > len(rec):
+                        return
+                    val = rec[i:i + vlen]
+                    i += vlen
+                elif typ != 0:
+                    return
             except ValueError:
                 return
-            if typ == 1 and len(key) >= 8:
-                user = key[:-8]
-                s = struct.unpack("<Q", key[-8:])[0] >> 8
-                old = result.get(user)
-                if old is None or s >= old[0]:
-                    result[user] = (s, val)
+            seq = base_seq + entry_idx
+            old = result.get(key)
+            if old is None or seq >= old[0]:
+                result[key] = (seq, val)
 
     while pos + 7 <= len(data):
         blk_end = (pos // block_sz + 1) * block_sz
@@ -305,7 +315,7 @@ def _leveldb_fingerprint(ls_dir: Path) -> tuple[tuple[str, int, int], ...]:
 
 def _parse_desktop_prefs(ls_dir: Path) -> dict[str, Any]:
     out: dict[str, Any] = {"visible": [], "effort": "", "favorites": [], "ok": False}
-    entries: dict[bytes, tuple[int, bytes]] = {}
+    entries: dict[bytes, tuple[int, bytes | None]] = {}
     try:
         for f in sorted(ls_dir.iterdir()):
             try:
@@ -322,12 +332,14 @@ def _parse_desktop_prefs(ls_dir: Path) -> dict[str, Any]:
         b"hermes.desktop.composer.reasoning-effort": "effort",
         b"hermes.desktop.favorite-models": "favorites",
     }
-    chosen: dict[str, tuple[int, bytes]] = {}
+    chosen: dict[str, tuple[int, bytes | None]] = {}
     for key, (seq, val) in entries.items():
         name = next((v for k, v in want.items() if key.endswith(k)), None)
         if name and (name not in chosen or seq >= chosen[name][0]):
             chosen[name] = (seq, val)
     for name, (_, val) in chosen.items():
+        if val is None:
+            continue
         text = val.decode("utf-8", "replace").lstrip("\x01")
         try:
             if name == "effort":
@@ -404,7 +416,11 @@ class HermesAdapter(BaseAdapter):
 
     def active_session_ids(self) -> set[str]:
         with _JOBS_LOCK:
-            return set(_SESSION_JOB.keys())
+            sids = set(_SESSION_JOB.keys())
+            for qkey, q in _SESSION_QUEUE.items():
+                if q and not qkey.startswith("new-"):
+                    sids.add(qkey)
+            return sids
 
     def capabilities(self) -> dict[str, Any]:
         return {
@@ -450,7 +466,7 @@ class HermesAdapter(BaseAdapter):
         db_p = _hermes_home() / "state.db"
         if db_p.is_file():
             try:
-                with closing(self._db()) as conn:
+                with closing(self._db_ro()) as conn:
                     rows = conn.execute("SELECT DISTINCT cwd FROM sessions WHERE cwd IS NOT NULL AND cwd != '' ORDER BY started_at DESC LIMIT 20").fetchall()
                 for r in rows:
                     p = Path(r["cwd"])
@@ -658,12 +674,12 @@ class HermesAdapter(BaseAdapter):
             ftxt = str(live.get("pending_user") or "").strip()
             if ftxt:
                 first_user_line = ftxt.splitlines()[0][:45]
+        visible_users = sum(1 for m in msgs if m.get("role") == "user")
         if live:
             pending_u = str(live.get("pending_user") or "").strip()
             base_uc = int(live.get("base_user_count") or 0)
             if pending_u:
-                cur_uc = sum(1 for m in msgs if m.get("role") == "user")
-                if cur_uc <= base_uc:
+                if total_user_turns <= base_uc:
                     msgs.append({
                         "id": f"pending-{len(msgs) + 1}",
                         "role": "user",
@@ -677,35 +693,21 @@ class HermesAdapter(BaseAdapter):
                     })
             live_content = str(live.get("content") or "").strip()
             live_reason = str(live.get("reasoning") or "").strip()
-            if live_content or live_reason:
-                already_persisted = False
-                for m in reversed(msgs):
-                    if m.get("role") == "user":
-                        break
-                    if m.get("role") == "assistant":
-                        mc = str(m.get("content") or "").strip()
-                        mr = str(m.get("reasoning") or "").strip()
-                        if (not live_content or live_content in mc or mc in live_content) and (
-                            not live_reason or live_reason in mr or mr in live_reason
-                        ):
-                            already_persisted = True
-                        break
-                if not already_persisted:
-                    msgs.append({
-                        "id": f"streaming-{len(msgs) + 1}",
-                        "role": "assistant",
-                        "content": live_content,
-                        "reasoning": live_reason or None,
-                        "tool_name": None,
-                        "tool_calls": None,
-                        "files": [],
-                        "timestamp": time.time(),
-                        "display_kind": None,
-                        "streaming": True,
-                    })
+            if (live_content or live_reason) and not is_live_already_persisted(msgs, live_content, live_reason):
+                msgs.append({
+                    "id": f"streaming-{len(msgs) + 1}",
+                    "role": "assistant",
+                    "content": live_content,
+                    "reasoning": live_reason or None,
+                    "tool_name": None,
+                    "tool_calls": None,
+                    "files": [],
+                    "timestamp": time.time(),
+                    "display_kind": None,
+                    "streaming": True,
+                })
         keys = set(srow.keys()) if srow else set()
         eff_val = sess_eff or _default_effort()
-        visible_users = sum(1 for m in msgs if m.get("role") == "user")
         user_turn_offset = max(0, total_user_turns - visible_users)
         return 200, {
             "session": {
@@ -739,9 +741,8 @@ class HermesAdapter(BaseAdapter):
             return None
 
     def rewind_session(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        with _JOBS_LOCK:
-            if sid in _SESSION_JOB:
-                return 409, {"error": "当前会话正在运行，请先停止后再撤回"}
+        if sid in self.active_session_ids():
+            return 409, {"error": "当前会话正在运行，请先停止后再撤回"}
         token = str(body.get("rewind_token") or "").strip()
         m = re.fullmatch(r"msg:(\d+)", token)
         if not m:
@@ -839,12 +840,12 @@ class HermesAdapter(BaseAdapter):
     def _run_turn(self, session_id: str | None, text: str, job_id: str,
                   discover_new: bool = False, model: str | None = None,
                   effort: str | None = None, image: str | None = None, file_path: str | None = None) -> None:
-        import subprocess
         before_ids: set[str] = set()
         t0 = time.time()
-        if discover_new:
+        db_p = _hermes_home() / "state.db"
+        if discover_new and db_p.is_file():
             try:
-                with closing(self._db()) as conn:
+                with closing(self._db_ro()) as conn:
                     before_ids = {r[0] for r in conn.execute("SELECT id FROM sessions")}
             except Exception:
                 pass
@@ -859,7 +860,7 @@ class HermesAdapter(BaseAdapter):
         else:
             query_text = body_txt or "你好"
 
-        cmd = [str(_hermes_bin()), "chat", "-q", query_text, "--format", "stream-json"]
+        cmd = [str(_hermes_bin()), "chat", f"--query={query_text}", "--format", "stream-json"]
         if image and os.path.isfile(image):
             cmd += ["--image", str(image)]
         if session_id:
@@ -879,9 +880,9 @@ class HermesAdapter(BaseAdapter):
         proc = None
         init_db_cnt = 0
         base_user_count = 0
-        if session_id:
+        if session_id and db_p.is_file():
             try:
-                with closing(self._db()) as conn:
+                with closing(self._db_ro()) as conn:
                     r = conn.execute(
                         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN role='user' THEN 1 ELSE 0 END), 0) FROM messages WHERE session_id=?",
                         (session_id,),
@@ -914,10 +915,13 @@ class HermesAdapter(BaseAdapter):
         def _bind_sid(new_sid: str) -> None:
             nonlocal cur_sid
             new_sid = (new_sid or "").strip()
-            if not new_sid or cur_sid == new_sid:
+            if not new_sid:
                 return
-            old_sid = cur_sid
             with _JOBS_LOCK:
+                if cur_sid == new_sid:
+                    return
+                old_sid = cur_sid
+                cur_sid = new_sid
                 if discover_new:
                     if len(_CLAIMED_SIDS) > 200:
                         _CLAIMED_SIDS.clear()
@@ -932,7 +936,6 @@ class HermesAdapter(BaseAdapter):
                 _SESSION_JOB.setdefault(new_sid, job_id)
             if old_sid:
                 _LIVE_BUFFERS.pop(old_sid, None)
-            cur_sid = new_sid
             _LIVE_BUFFERS.setdefault(new_sid, {
                 "content": "",
                 "reasoning": "",
@@ -954,7 +957,7 @@ class HermesAdapter(BaseAdapter):
                     _JOBS[job_id]["status"] = "done"
                     return
             proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env=env, cwd=str(hhome), **popen_extra_kwargs(),
                 text=True, encoding="utf-8", errors="replace",
             )
@@ -984,7 +987,7 @@ class HermesAdapter(BaseAdapter):
             timer.daemon = True
             timer.start()
 
-            err_lines: list[str] = []
+            err_lines: deque[str] = deque(maxlen=60)
 
             def _drain_err() -> None:
                 if proc and proc.stderr:
@@ -996,7 +999,8 @@ class HermesAdapter(BaseAdapter):
                         if m:
                             _bind_sid(m.group(1))
 
-            threading.Thread(target=_drain_err, daemon=True).start()
+            err_thread = threading.Thread(target=_drain_err, daemon=True)
+            err_thread.start()
 
             def _watch() -> None:
                 last_cnt = init_db_cnt
@@ -1011,9 +1015,9 @@ class HermesAdapter(BaseAdapter):
                         if sid:
                             _bind_sid(sid)
                             watch_sid = sid
-                    if watch_sid:
+                    if watch_sid and db_p.is_file():
                         try:
-                            with closing(self._db()) as conn:
+                            with closing(self._db_ro()) as conn:
                                 row = conn.execute("SELECT COUNT(*) FROM messages WHERE session_id=?", (watch_sid,)).fetchone()
                                 cnt = int(row[0]) if row else 0
                             if cnt != last_cnt:
@@ -1026,7 +1030,7 @@ class HermesAdapter(BaseAdapter):
             threading.Thread(target=_watch, daemon=True).start()
 
             stream_err = ""
-            out_lines: list[str] = []
+            out_lines: deque[str] = deque(maxlen=60)
             if proc.stdout:
                 for raw_l in proc.stdout:
                     with _JOBS_LOCK:
@@ -1087,6 +1091,7 @@ class HermesAdapter(BaseAdapter):
             if aborted_now and proc.poll() is None:
                 kill_proc_tree(proc.pid)
             rc = proc.wait()
+            err_thread.join(timeout=1.0)
             if timer:
                 timer.cancel()
             if timed_out:
@@ -1104,9 +1109,10 @@ class HermesAdapter(BaseAdapter):
                         _JOBS[job_id]["status"] = "done"
                 return
 
-            combined = "\n".join(x for x in (err_lines + out_lines) if x).strip()
+            all_lines = list(err_lines) + list(out_lines)
+            combined = "\n".join(x for x in all_lines if x).strip()
             has_err = bool(stream_err) or any(
-                l.startswith("Error:") or l.startswith("hermes: error:") for l in (err_lines + out_lines)
+                l.startswith("Error:") or l.startswith("hermes: error:") for l in all_lines
             )
             if rc != 0 or has_err:
                 with _JOBS_LOCK:
@@ -1175,14 +1181,19 @@ class HermesAdapter(BaseAdapter):
                             break
                     if not q:
                         _SESSION_QUEUE.pop(qkey, None)
+            restarting_same_sid = bool(
+                final_key and any(nj.get("session_id") == final_key for nj in to_start)
+            )
             if final_key:
                 EVENT_BUS.publish(f"session:hermes:{final_key}", "error" if final_st == "error" else "done", {
                     "status": final_st, "error": final_err, "session_id": final_key,
                 })
-                EVENT_BUS.publish("global", "session_status", {
-                    "agent": "hermes", "session_id": final_key, "job_id": job_id,
-                    "status": "error" if final_st == "error" else "idle",
-                })
+                if final_st == "error" or not restarting_same_sid:
+                    EVENT_BUS.publish("global", "session_status", {
+                        "agent": "hermes", "session_id": final_key, "job_id": job_id,
+                        "status": "error" if final_st == "error" else "idle",
+                        **({"error": final_err} if final_st == "error" and final_err else {}),
+                    })
             for nj in to_start:
                 p = nj["params"]
                 threading.Thread(
@@ -1228,7 +1239,10 @@ class HermesAdapter(BaseAdapter):
         text = str(body.get("text") or "").strip()
         image = str(body.get("image") or "").strip() or None
         file_path = str(body.get("file") or "").strip() or None
-        model = str(body.get("model") or "").strip() or None
+        try:
+            model = validate_model_id(str(body.get("model") or "")) or None
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         effort = str(body.get("effort") or "").strip().lower() or None
         if not text and not image and not file_path:
             return 400, {"error": "消息、图片或文件不能全部为空"}
@@ -1244,8 +1258,18 @@ class HermesAdapter(BaseAdapter):
         file_path = str(body.get("file") or "").strip() or None
         if not text and not image and not file_path:
             return 400, {"error": "消息、图片或文件不能全部为空"}
-        with closing(self._db_ro()) as conn:
-            exists = conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone()
+        if image and not os.path.isfile(image):
+            return 400, {"error": "图片文件不存在"}
+        if file_path and not os.path.isfile(file_path):
+            return 400, {"error": "上传文件不存在"}
+        db_p = _hermes_home() / "state.db"
+        if not db_p.is_file():
+            return 404, {"error": "Hermes 数据库未就绪"}
+        try:
+            with closing(self._db_ro()) as conn:
+                exists = conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone()
+        except sqlite3.OperationalError as exc:
+            return 503, {"error": f"Hermes 数据库暂不可读：{exc}"}
         if not exists:
             return 404, {"error": "会话不存在"}
         return 200, self._start_job(sid, text, discover_new=False, image=image, file_path=file_path)
@@ -1294,27 +1318,43 @@ class HermesAdapter(BaseAdapter):
         return 200, {"ok": True, "aborted": found, "killed": killed}
 
     def rename_session(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        import subprocess
         title = str(body.get("title") or "").strip()[:80]
         if not title:
             return 400, {"error": "标题为空"}
-        with closing(self._db_ro()) as conn:
-            exists = conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone()
+        db_p = _hermes_home() / "state.db"
+        if not db_p.is_file():
+            return 404, {"error": "Hermes 数据库未就绪"}
+        try:
+            with closing(self._db_ro()) as conn:
+                exists = conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone()
+        except sqlite3.OperationalError as exc:
+            return 503, {"error": f"Hermes 数据库暂不可读：{exc}"}
         if not exists:
             return 404, {"error": "会话不存在"}
-        r = subprocess.run(
-            [str(_hermes_bin()), "sessions", "rename", sid, title],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=60, creationflags=0x08000000 if os.name == "nt" else 0,
-            env={**os.environ, "HERMES_HOME": str(_hermes_home())},
-        )
+        try:
+            r = subprocess.run(
+                [str(_hermes_bin()), "sessions", "rename", sid, title],
+                stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=60, creationflags=0x08000000 if os.name == "nt" else 0,
+                env={**os.environ, "HERMES_HOME": str(_hermes_home())},
+            )
+        except FileNotFoundError:
+            return 500, {"error": "未检测到 Hermes CLI"}
+        except subprocess.TimeoutExpired:
+            return 504, {"error": "重命名超时"}
+        except OSError as exc:
+            return 500, {"error": f"重命名执行失败：{exc}"}
         if r.returncode != 0:
             return 500, {"error": (r.stderr or r.stdout or "重命名失败")[-400:]}
         return 200, {"ok": True, "title": title}
 
     def switch_model(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        model = str(body.get("model") or "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9._:/-]{1,100}", model):
+        try:
+            model = validate_model_id(str(body.get("model") or ""))
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+        if not model:
             return 400, {"error": "模型名不合法"}
         return 200, self._start_job(sid, f"/model {model}")
 

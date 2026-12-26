@@ -40,9 +40,29 @@ class SessionQueueManager:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._states: dict[tuple[str, str], _SessionQueueState] = {}
+        self._session_locks: dict[tuple[str, str], threading.RLock] = {}
+        self._staged_sent: dict[tuple[str, str], dict[str, Any]] = {}
+        self._observed_job_sids: dict[tuple[str, str], str] = {}
         self._started = False
         self._adapters_getter: Callable[[], dict[str, Any]] | None = None
         self._wake = threading.Event()
+
+    def session_lock(self, agent: str, sid: str) -> threading.RLock:
+        """Return a per-(agent, sid) lock coordinating send, rewind, and queue dispatch."""
+        key = (agent, sid)
+        with self._lock:
+            lk = self._session_locks.get(key)
+            if lk is None:
+                if len(self._session_locks) > 512:
+                    # Prune idle locks whose session has no active state
+                    for old_k in list(self._session_locks.keys()):
+                        if len(self._session_locks) <= 256:
+                            break
+                        if old_k not in self._states:
+                            self._session_locks.pop(old_k, None)
+                lk = threading.RLock()
+                self._session_locks[key] = lk
+            return lk
 
     def start(self, adapters_getter: Callable[[], dict[str, Any]]) -> None:
         with self._lock:
@@ -117,6 +137,37 @@ class SessionQueueManager:
         with self._lock:
             st = self._state_unlocked(agent, sid)
             st.last_sent = rec
+
+    def stage_sent(self, agent: str, job_id: str, body: dict[str, Any]) -> None:
+        if not agent or not job_id:
+            return
+        rec = self._build_sent_record(body)
+        key = (agent, job_id)
+        with self._lock:
+            observed_sid = self._observed_job_sids.pop(key, None)
+            if observed_sid:
+                st = self._state_unlocked(agent, observed_sid)
+                if st.last_sent is None:
+                    st.last_sent = rec
+                return
+            self._staged_sent[key] = rec
+            while len(self._staged_sent) > 100:
+                self._staged_sent.pop(next(iter(self._staged_sent)))
+
+    def bind_job_session(self, agent: str, job_id: str, sid: str) -> None:
+        if not agent or not job_id or not sid or sid.startswith("pending_"):
+            return
+        key = (agent, job_id)
+        with self._lock:
+            rec = self._staged_sent.pop(key, None)
+            if rec is not None:
+                st = self._state_unlocked(agent, sid)
+                if st.last_sent is None:
+                    st.last_sent = rec
+                return
+            self._observed_job_sids[key] = sid
+            while len(self._observed_job_sids) > 128:
+                self._observed_job_sids.pop(next(iter(self._observed_job_sids)))
 
     def get_last_sent(self, agent: str, sid: str) -> dict[str, Any] | None:
         with self._lock:
@@ -264,11 +315,14 @@ class SessionQueueManager:
         should_publish = False
         with self._lock:
             st = self._states.get((agent, sid))
-            if st is not None and st.items and (force or time.monotonic() > st.interrupting_until):
-                st.paused = True
-                st.pause_reason = "aborted"
-                st.last_error = ""
-                should_publish = True
+            if st is not None:
+                if force:
+                    st.generation += 1
+                if st.items and (force or time.monotonic() > st.interrupting_until):
+                    st.paused = True
+                    st.pause_reason = "aborted"
+                    st.last_error = ""
+                    should_publish = True
             snap = self._snapshot_unlocked(agent, sid)
         if should_publish:
             self._publish(agent, sid, snap)
@@ -289,9 +343,16 @@ class SessionQueueManager:
                 continue
             agent = str(data.get("agent") or "")
             sid = str(data.get("session_id") or "")
+            job_id = str(data.get("job_id") or "")
             status = str(data.get("status") or "")
             if not agent or not sid:
                 continue
+            if job_id and not sid.startswith("pending_"):
+                self.bind_job_session(agent, job_id, sid)
+                try:
+                    CHECKPOINT_MANAGER.bind_job_session(agent, job_id, sid)
+                except Exception:
+                    pass
             if status == "error":
                 snap = None
                 with self._lock:
@@ -349,81 +410,98 @@ class SessionQueueManager:
                 ad = adapters.get(agent)
                 if ad is None:
                     continue
-                try:
-                    if sid in ad.active_session_ids():
-                        continue
-                except Exception:
-                    pass
-                # Wait for external terminal runs (e.g. Antigravity desktop client) to finish
-                try:
-                    c_s, s_res = ad.get_session(sid)
-                    if c_s == 200 and isinstance(s_res, dict):
-                        sess_info = s_res.get("session") or {}
-                        if sess_info.get("external_running"):
-                            continue
-                except Exception:
-                    pass
-
-                item: dict[str, Any] | None = None
-                with self._lock:
-                    st = self._states.get((agent, sid))
-                    if not st or st.paused or st.dispatching or st.sending_now or not st.items:
-                        continue
-                    item = st.items.pop(0)
-                    st.dispatching = True
-                    item_gen = st.generation
-                    st.last_error = ""
-                    snap_mid = self._snapshot_unlocked(agent, sid)
-                self._publish(agent, sid, snap_mid)
-
-                payload = {
-                    "text": item["text"],
-                    "permission_mode": item.get("permission_mode", ""),
-                    "image": item.get("image", ""),
-                    "image_name": item.get("image_name", ""),
-                    "file": item.get("file", ""),
-                    "file_name": item.get("file_name", ""),
-                }
-                cp_snap = None
-                cp_turn_idx: int | None = None
-                try:
-                    if ad.capabilities().get("rewind"):
-                        cp_turn_idx = self._count_user_turns(ad, sid)
-                        cp_snap = CHECKPOINT_MANAGER.capture_snapshot(ad.get_session_cwd(sid))
-                except Exception:
-                    cp_snap = None
-                    cp_turn_idx = None
-                try:
-                    code, res = ad.send_message(sid, payload)
-                except Exception as exc:
-                    code, res = 500, {"error": f"发送异常：{exc}"}
-                if code == 200 and cp_snap is not None and cp_turn_idx is not None:
+                with self.session_lock(agent, sid):
                     try:
-                        CHECKPOINT_MANAGER.bind_turn(agent, sid, cp_turn_idx, cp_snap, str(item.get("text") or "")[:60])
+                        if sid in ad.active_session_ids():
+                            continue
+                    except Exception:
+                        pass
+                    # Wait for external terminal runs (e.g. Antigravity desktop client) to finish
+                    try:
+                        c_s, s_res = ad.get_session(sid)
+                        if c_s == 200 and isinstance(s_res, dict):
+                            sess_info = s_res.get("session") or {}
+                            if sess_info.get("external_running"):
+                                continue
                     except Exception:
                         pass
 
-                with self._lock:
-                    st = self._state_unlocked(agent, sid)
-                    st.dispatching = False
-                    if code == 200:
-                        st.last_sent = self._build_sent_record(payload)
-                        st.interrupting_until = 0.0
+                    item: dict[str, Any] | None = None
+                    with self._lock:
+                        st = self._states.get((agent, sid))
+                        if not st or st.paused or st.dispatching or st.sending_now or not st.items:
+                            continue
+                        item = st.items.pop(0)
+                        st.dispatching = True
+                        item_gen = st.generation
                         st.last_error = ""
-                    elif st.generation != item_gen:
-                        pass
-                    elif code == 409:
-                        st.items.insert(0, item)
-                    else:
-                        st.items.insert(0, item)
-                        st.paused = True
-                        st.pause_reason = "error"
-                        err_msg = ""
-                        if isinstance(res, dict):
-                            err_msg = str(res.get("error") or "")
-                        st.last_error = err_msg or f"发送失败 (HTTP {code})"
-                    snap_after = self._snapshot_unlocked(agent, sid)
-                self._publish(agent, sid, snap_after)
+                        snap_mid = self._snapshot_unlocked(agent, sid)
+                    self._publish(agent, sid, snap_mid)
+
+                    payload = {
+                        "text": item["text"],
+                        "permission_mode": item.get("permission_mode", ""),
+                        "image": item.get("image", ""),
+                        "image_name": item.get("image_name", ""),
+                        "file": item.get("file", ""),
+                        "file_name": item.get("file_name", ""),
+                    }
+                    cp_snap = None
+                    cp_turn_idx: int | None = None
+                    try:
+                        if ad.capabilities().get("file_checkpoint", True) is not False:
+                            cp_turn_idx = self._count_user_turns(ad, sid)
+                            cp_snap = CHECKPOINT_MANAGER.capture_snapshot(ad.get_session_cwd(sid))
+                    except Exception:
+                        cp_snap = None
+                        cp_turn_idx = None
+
+                    # Re-check queue state after potentially slow snapshot capture
+                    with self._lock:
+                        st_chk = self._states.get((agent, sid))
+                        cancelled_mid = bool(
+                            st_chk is not None and (st_chk.paused or st_chk.generation != item_gen)
+                        )
+                        if cancelled_mid and st_chk is not None:
+                            st_chk.dispatching = False
+                            if st_chk.paused:
+                                st_chk.items.insert(0, item)
+                            snap_abort = self._snapshot_unlocked(agent, sid)
+                    if cancelled_mid:
+                        self._publish(agent, sid, snap_abort)
+                        continue
+
+                    try:
+                        code, res = ad.send_message(sid, payload)
+                    except Exception as exc:
+                        code, res = 500, {"error": f"发送异常：{exc}"}
+                    if code == 200 and cp_snap is not None and cp_turn_idx is not None:
+                        try:
+                            CHECKPOINT_MANAGER.bind_turn(agent, sid, cp_turn_idx, cp_snap, str(item.get("text") or "")[:60])
+                        except Exception:
+                            pass
+
+                    with self._lock:
+                        st = self._state_unlocked(agent, sid)
+                        st.dispatching = False
+                        if code == 200:
+                            st.last_sent = self._build_sent_record(payload)
+                            st.interrupting_until = 0.0
+                            st.last_error = ""
+                        elif st.generation != item_gen:
+                            pass
+                        elif code == 409:
+                            st.items.insert(0, item)
+                        else:
+                            st.items.insert(0, item)
+                            st.paused = True
+                            st.pause_reason = "error"
+                            err_msg = ""
+                            if isinstance(res, dict):
+                                err_msg = str(res.get("error") or "")
+                            st.last_error = err_msg or f"发送失败 (HTTP {code})"
+                        snap_after = self._snapshot_unlocked(agent, sid)
+                    self._publish(agent, sid, snap_after)
 
 
 QUEUE_MANAGER = SessionQueueManager()

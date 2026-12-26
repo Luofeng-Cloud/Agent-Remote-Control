@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import collections
+import datetime
 import json
 import os
 import re
@@ -342,3 +344,163 @@ def prune_jobs_dict(
                 break
             if jobs[jid].get("status") not in active_states:
                 jobs.pop(jid, None)
+
+
+_CMD_JS_SHIM_RE = re.compile(
+    r"""(?i)["']?(?:%~dp0|%dp0%)\\?([^\r\n"'&|<>]+?\.(?:m?c?js))["']?"""
+)
+_MODEL_FORBIDDEN_CHARS = set('&|<> ;$`"\'%^!\r\n\t\0')
+
+
+def resolve_cli_cmd(bin_path: str, node_bin: str = "") -> list[str]:
+    """Conservatively resolve a Windows npm/pnpm/yarn `.cmd`/`.bat` shim to `[node, script.js]`.
+
+    Falls back cleanly to `[bin_path]` if the platform is not Windows, the suffix is
+    not `.cmd`/`.bat`, no local JS entry is detected, or neither the JS file nor `node`
+    exists.
+    """
+    if not bin_path:
+        return [bin_path]
+    if os.name != "nt":
+        return [bin_path]
+    try:
+        p = Path(bin_path)
+        if p.suffix.lower() not in (".cmd", ".bat") or not p.is_file():
+            return [bin_path]
+        if p.stat().st_size > 8192:
+            return [bin_path]
+        text = decode_text(p.read_bytes())
+    except OSError:
+        return [bin_path]
+
+    cmd_dir = p.resolve().parent
+    js_path: Path | None = None
+    for m in _CMD_JS_SHIM_RE.finditer(text):
+        rel = m.group(1).strip().replace("/", "\\").lstrip("\\")
+        if not rel or "%" in rel:
+            continue
+        cand = (cmd_dir / rel).resolve()
+        try:
+            if cand.is_file():
+                js_path = cand
+                break
+        except OSError:
+            continue
+    if js_path is None:
+        return [bin_path]
+
+    node_exe = ""
+    candidates: list[str] = []
+    if node_bin:
+        candidates.append(node_bin)
+    sibling_node = cmd_dir / "node.exe"
+    if sibling_node.is_file():
+        candidates.append(str(sibling_node))
+    which_node = shutil.which("node")
+    if which_node:
+        candidates.append(which_node)
+    for c in candidates:
+        try:
+            cp = Path(c)
+            if cp.is_file():
+                node_exe = str(cp)
+                break
+        except OSError:
+            continue
+    if not node_exe:
+        return [bin_path]
+    return [node_exe, str(js_path)]
+
+
+def validate_model_id(model: str) -> str:
+    """Validate a model identifier before passing it to CLI flags or persistence."""
+    s = str(model or "").strip()
+    if not s:
+        return ""
+    if len(s) > 200 or s.startswith("-"):
+        raise ValueError("无效的模型名称")
+    for ch in s:
+        o = ord(ch)
+        if o < 32 or o == 127 or ch.isspace() or ch in _MODEL_FORBIDDEN_CHARS:
+            raise ValueError("无效的模型名称")
+    return s
+
+
+def feed_stdin_async(proc: Any, payload: bytes) -> threading.Thread:
+    """Write `payload` to `proc.stdin` on a daemon thread and close stdin cleanly."""
+    def _writer() -> None:
+        stream = getattr(proc, "stdin", None)
+        if stream is None:
+            return
+        try:
+            if payload:
+                stream.write(payload)
+                stream.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
+    t = threading.Thread(target=_writer, daemon=True)
+    t.start()
+    return t
+
+
+def drain_stream_bounded(
+    stream: Any,
+    maxlen: int = 60,
+) -> tuple[collections.deque[str], threading.Thread]:
+    """Drain non-empty stripped lines from a text/binary stream into a bounded deque."""
+    buf: collections.deque[str] = collections.deque(maxlen=max(1, int(maxlen)))
+
+    def _drain() -> None:
+        if stream is None:
+            return
+        try:
+            for raw in stream:
+                if isinstance(raw, (bytes, bytearray)):
+                    line = decode_text(bytes(raw)).strip()
+                else:
+                    line = str(raw).strip()
+                if line:
+                    buf.append(line)
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_drain, daemon=True)
+    t.start()
+    return buf, t
+
+
+def parse_ts(val: Any) -> float:
+    """Safely parse epoch seconds/milliseconds, numeric strings, or ISO-8601 timestamps."""
+    if val is None or val == "" or isinstance(val, bool):
+        return 0.0
+    if isinstance(val, (int, float)):
+        num = float(val)
+        if num != num or num in (float("inf"), float("-inf")):
+            return 0.0
+        return num / 1000.0 if abs(num) > 1e12 else num
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return 0.0
+        try:
+            num = float(s)
+            if num != num or num in (float("inf"), float("-inf")):
+                return 0.0
+            return num / 1000.0 if abs(num) > 1e12 else num
+        except ValueError:
+            pass
+        try:
+            iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+            dt = datetime.datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return 0.0
+    return 0.0

@@ -21,13 +21,15 @@ try:
 except ImportError:
     tomllib = None  # type: ignore[assignment]
 
-from .base import BaseAdapter, sqlite_sig, stat_sig
+from .base import BaseAdapter, is_live_already_persisted, sqlite_sig, stat_sig
 from shared.events import EVENT_BUS
 from shared.files import register_allowed_files
 from shared.paths import build_file_entry, extract_files_from_value, extract_paths_from_text
 from shared.proc import (
     atomic_write_json,
     close_proc_pipes,
+    drain_stream_bounded,
+    feed_stdin_async,
     kill_proc_tree,
     parse_env_file,
     parse_extra_roots,
@@ -35,7 +37,9 @@ from shared.proc import (
     prune_dict_fifo,
     prune_jobs_dict,
     read_json_safe,
+    resolve_cli_cmd,
     sqlite_ro_uri,
+    validate_model_id,
 )
 from shared.rewind import atomic_write_lines, backup_file
 
@@ -83,10 +87,10 @@ def _codex_cmd() -> list[str]:
         p = Path(env_bin)
         if p.suffix.lower() in (".js", ".cjs", ".mjs"):
             return [shutil.which("node") or "node", str(p)]
-        return [str(p)]
+        return resolve_cli_cmd(str(p))
     w = shutil.which("codex") or shutil.which("codex.cmd")
     if w:
-        return [w]
+        return resolve_cli_cmd(w)
     appdata = os.environ.get("APPDATA", "")
     cands = [
         Path.home() / ".local" / "bin" / ("codex.exe" if os.name == "nt" else "codex"),
@@ -95,15 +99,15 @@ def _codex_cmd() -> list[str]:
     ]
     if appdata:
         cands.extend([
-            Path(appdata) / "npm" / "codex.cmd",
             Path(appdata) / "npm" / "node_modules" / "@openai" / "codex" / "bin" / "codex.js",
             Path(appdata) / "npm" / "node_modules" / "@openai" / "codex-win32-x64" / "vendor" / "x86_64-pc-windows-msvc" / "bin" / "codex.exe",
+            Path(appdata) / "npm" / "codex.cmd",
         ])
     for c in cands:
         if c.is_file():
             if c.suffix.lower() in (".js", ".cjs", ".mjs"):
                 return [shutil.which("node") or "node", str(c)]
-            return [str(c)]
+            return resolve_cli_cmd(str(c))
     return ["codex"]
 
 
@@ -339,6 +343,9 @@ class CodexAdapter(BaseAdapter):
     accent = "#139b73"
     icon_path = "icons/codex.png"
 
+    def default_cwd(self) -> str:
+        return _default_cwd()
+
     def active_session_ids(self) -> set[str]:
         with _JOBS_LOCK:
             return set(_SESSION_JOB.keys())
@@ -508,19 +515,7 @@ class CodexAdapter(BaseAdapter):
             live_content = str(live.get("content") or "").strip()
             live_reason = str(live.get("reasoning") or "").strip()
             if live_content or live_reason:
-                already_persisted = False
-                for m in reversed(out_msgs):
-                    if m.get("role") == "user":
-                        break
-                    if m.get("role") == "assistant":
-                        mc = str(m.get("content") or "").strip()
-                        mr = str(m.get("reasoning") or "").strip()
-                        if (not live_content or live_content in mc or mc in live_content) and (
-                            not live_reason or live_reason in mr or mr in live_reason
-                        ):
-                            already_persisted = True
-                        break
-                if not already_persisted:
+                if not is_live_already_persisted(out_msgs, live_content, live_reason):
                     out_msgs.append({
                         "id": len(out_msgs) + 1,
                         "role": "assistant",
@@ -624,10 +619,23 @@ class CodexAdapter(BaseAdapter):
                   model: str | None = None, effort: str | None = None,
                   perm_mode: str = "") -> None:
         meta = self._load_meta().get(session_id) or {}
-        run_cwd = cwd or meta.get("cwd") or _default_cwd()
+        sess_info: dict[str, Any] = {}
+        if not is_new and session_id and (not meta.get("cwd") or not meta.get("model")):
+            fp_sess = self._find_rollout(session_id)
+            if fp_sess is not None:
+                sess_info, _ = _parse_rollout(fp_sess)
+        run_cwd = cwd or meta.get("cwd") or sess_info.get("cwd") or _default_cwd()
         if not os.path.isdir(run_cwd):
             run_cwd = _default_cwd()
-        run_model = (model or meta.get("model") or _cfg("CODEX_DEFAULT_MODEL", "gpt-5.4")).strip()
+        cfg_model = str(_read_codex_config().get("model") or "").strip()
+        run_model = (
+            model
+            or meta.get("model")
+            or sess_info.get("model")
+            or _cfg("CODEX_DEFAULT_MODEL", "")
+            or cfg_model
+            or "gpt-5.4"
+        ).strip()
         run_effort = (effort or meta.get("effort") or _cfg("CODEX_DEFAULT_EFFORT", "high")).strip()
         run_perm = (perm_mode or meta.get("permission_mode") or _cfg("CODEX_PERMISSION_MODE", "bypassPermissions")).strip()
 
@@ -712,19 +720,8 @@ class CodexAdapter(BaseAdapter):
             timer.daemon = True
             timer.start()
 
-            if proc.stdin:
-                proc.stdin.write(prompt.encode("utf-8"))
-                proc.stdin.flush()
-                proc.stdin.close()
-
-            err_lines: list[str] = []
-
-            def _drain() -> None:
-                if proc.stderr:
-                    for rl in iter(proc.stderr.readline, b""):
-                        err_lines.append(rl.decode("utf-8", "replace").strip())
-
-            threading.Thread(target=_drain, daemon=True).start()
+            err_lines, err_thread = drain_stream_bounded(proc.stderr)
+            feed_stdin_async(proc, prompt.encode("utf-8"))
             if proc.stdout:
                 for raw_l in iter(proc.stdout.readline, b""):
                     with _JOBS_LOCK:
@@ -782,6 +779,7 @@ class CodexAdapter(BaseAdapter):
             if aborted_now and proc.poll() is None:
                 kill_proc_tree(proc.pid)
             rc = proc.wait()
+            err_thread.join(timeout=1.0)
             final_status = "done"
             final_error = None
             with _JOBS_LOCK:
@@ -791,22 +789,24 @@ class CodexAdapter(BaseAdapter):
                     final_status = "aborted"
                 elif rc != 0:
                     _JOBS[job_id]["status"] = "error"
-                    final_error = "\n".join(err_lines[-10:]) or f"Codex 退出码 {rc}"
+                    final_error = "\n".join(list(err_lines)[-10:]) or f"Codex 退出码 {rc}"
                     _JOBS[job_id]["error"] = final_error
                     final_status = "error"
                 else:
                     _JOBS[job_id]["status"] = "done"
-            self._update_meta(target_sid, updated_at=time.time())
-            EVENT_BUS.publish(f"session:codex:{target_sid}", "done" if final_status != "error" else "error", {
-                "status": final_status, "error": final_error, "session_id": target_sid,
-            })
+            if target_sid and not target_sid.startswith("pending_"):
+                self._update_meta(target_sid, updated_at=time.time())
+                EVENT_BUS.publish(f"session:codex:{target_sid}", "done" if final_status != "error" else "error", {
+                    "status": final_status, "error": final_error, "session_id": target_sid,
+                })
         except Exception as exc:
             with _JOBS_LOCK:
                 _JOBS[job_id]["status"] = "error"
                 _JOBS[job_id]["error"] = f"执行异常：{exc}"
-            EVENT_BUS.publish(f"session:codex:{target_sid}", "error", {
-                "status": "error", "error": f"执行异常：{exc}", "session_id": target_sid,
-            })
+            if target_sid and not target_sid.startswith("pending_"):
+                EVENT_BUS.publish(f"session:codex:{target_sid}", "error", {
+                    "status": "error", "error": f"执行异常：{exc}", "session_id": target_sid,
+                })
         finally:
             if timer:
                 timer.cancel()
@@ -829,9 +829,10 @@ class CodexAdapter(BaseAdapter):
                 for bs in bound_sids:
                     if bs and _SESSION_JOB.get(bs) == job_id:
                         _SESSION_JOB.pop(bs, None)
-            EVENT_BUS.publish("global", "session_status", {
-                "agent": "codex", "session_id": target_sid, "job_id": job_id, "status": end_status,
-            })
+            if target_sid and not target_sid.startswith("pending_"):
+                EVENT_BUS.publish("global", "session_status", {
+                    "agent": "codex", "session_id": target_sid, "job_id": job_id, "status": end_status,
+                })
 
     def _enqueue(self, sid: str, text: str, is_new: bool = False, **kw: Any) -> tuple[int, dict[str, Any]]:
         with _JOBS_LOCK:
@@ -855,11 +856,15 @@ class CodexAdapter(BaseAdapter):
         file_path = str(body.get("file") or "").strip()
         if not text and not image and not file_path:
             return 400, {"error": "消息不能为空"}
+        try:
+            model_arg = validate_model_id(str(body.get("model") or "")) or None
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         return self._enqueue(
             f"pending_{secrets.token_hex(6)}", text, is_new=True,
             cwd=str(body.get("cwd") or "").strip() or None,
             image=image, file_path=file_path,
-            model=str(body.get("model") or "").strip() or None,
+            model=model_arg,
             effort=str(body.get("effort") or "").strip() or None,
             perm_mode=str(body.get("permission_mode") or "").strip(),
         )
@@ -916,7 +921,10 @@ class CodexAdapter(BaseAdapter):
         return 200, {"ok": True, "pinned": pinned}
 
     def switch_model(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        model = str(body.get("model") or "").strip()
+        try:
+            model = validate_model_id(str(body.get("model") or ""))
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         if not model:
             return 400, {"error": "模型不能为空"}
         self._update_meta(sid, model=model)

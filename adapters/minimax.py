@@ -15,20 +15,25 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from .base import BaseAdapter, sqlite_sig, stat_sig
+from .base import BaseAdapter, is_live_already_persisted, sqlite_sig, stat_sig
 from shared.events import EVENT_BUS
 from shared.files import register_allowed_files
 from shared.paths import build_file_entry, extract_files_from_value, extract_paths_from_text
 from shared.proc import (
     atomic_write_json,
     close_proc_pipes,
+    drain_stream_bounded,
+    feed_stdin_async,
     kill_proc_tree,
     parse_env_file,
     parse_extra_roots,
+    parse_ts,
     popen_extra_kwargs,
     prune_jobs_dict,
     read_json_safe,
+    resolve_cli_cmd,
     sqlite_ro_uri,
+    validate_model_id,
 )
 
 ARC2_ROOT = Path(__file__).resolve().parent.parent
@@ -94,6 +99,9 @@ def _wrap_mcode_path(p: Path | str) -> list[str] | None:
     if suffix in (".js", ".cjs", ".mjs"):
         return [_node_bin(), str(path)]
     if suffix in (".cmd", ".bat") and os.name == "nt":
+        resolved = resolve_cli_cmd(str(path), _node_bin())
+        if len(resolved) >= 2 or not resolved[0].lower().endswith((".cmd", ".bat")):
+            return resolved
         return ["cmd", "/c", str(path)]
     return [str(path)]
 
@@ -403,6 +411,9 @@ class MinimaxAdapter(BaseAdapter):
         with _JOBS_LOCK:
             return set(_SESSION_JOB.keys())
 
+    def default_cwd(self) -> str:
+        return _default_cwd()
+
     def capabilities(self) -> dict[str, Any]:
         return {
             "models": True,
@@ -423,7 +434,8 @@ class MinimaxAdapter(BaseAdapter):
         now = time.time()
         with _HEALTH_LOCK:
             cached = _HEALTH_CACHE.get("val")
-            if cached is not None and now - float(_HEALTH_CACHE.get("t") or 0.0) < 60.0:
+            eff_ttl = 60.0 if (isinstance(cached, dict) and cached.get("ok")) else 5.0
+            if cached is not None and now - float(_HEALTH_CACHE.get("t") or 0.0) < eff_ttl:
                 return cached
             cmd = _mcode_cmd()
             cli_ok = _mcode_cli_ok(cmd)
@@ -505,7 +517,7 @@ class MinimaxAdapter(BaseAdapter):
                         "cwd": ov.get("cwd") or str(r["workspace_dir"] or "") or _default_cwd(),
                         "model": ov.get("model") or _default_minimax_model(),
                         "effort": ov.get("effort") or "high",
-                        "last_activity_at": max(float(ts_ms) / 1000.0, float(ov.get("updated_at") or 0)),
+                        "last_activity_at": max(parse_ts(ts_ms), float(ov.get("updated_at") or 0)),
                         "message_count": int(r["msg_cnt"] or 0),
                         "pinned": bool(ov.get("pinned")),
                         "archived": bool(ov.get("archived", bool(r["archived"]))),
@@ -550,6 +562,7 @@ class MinimaxAdapter(BaseAdapter):
         title = ov.get("title") or ""
         cwd = ov.get("cwd") or ""
         found_db = False
+        db_user_total: int | None = None
         ui_msgs: list[dict[str, Any]] = []
         if dbp.is_file():
             try:
@@ -563,6 +576,12 @@ class MinimaxAdapter(BaseAdapter):
                         found_db = True
                         title = title or str(sr["title"] or "").strip()
                         cwd = cwd or str(sr["workspace_dir"] or "")
+                    uc_row = conn.execute(
+                        "SELECT COUNT(*) FROM local_runtime_message_rows WHERE session_id=? AND role='user'",
+                        (sid,),
+                    ).fetchone()
+                    if uc_row is not None:
+                        db_user_total = int(uc_row[0] or 0)
                     rows = conn.execute(
                         "SELECT id, role, created_at_ms, data_json FROM local_runtime_message_rows WHERE session_id=? ORDER BY id DESC LIMIT 500",
                         (sid,),
@@ -582,7 +601,7 @@ class MinimaxAdapter(BaseAdapter):
                     raw_role = str(obj.get("role") or row["role"] or "").strip()
                     if raw_role not in ("user", "assistant", "tool"):
                         continue
-                    ts = float(obj.get("timestamp") or row["created_at_ms"] or 0) / 1000.0
+                    ts = parse_ts(obj.get("timestamp") if obj.get("timestamp") not in (None, "") else row["created_at_ms"])
                     if raw_role == "tool":
                         txt = _extract_result_text(obj.get("content") or obj.get("output") or obj.get("msg_content") or "")
                         if txt:
@@ -678,24 +697,16 @@ class MinimaxAdapter(BaseAdapter):
             except Exception:
                 pass
 
-        if not found_db and not ov:
+        with _JOBS_LOCK:
+            active_jid = _SESSION_JOB.get(sid)
+        live = _LIVE_BUFFERS.get(sid)
+        if not found_db and not ov and not active_jid and not live:
             return 404, {"error": "会话不存在"}
 
-        live = _LIVE_BUFFERS.get(sid)
         if live and (live.get("content") or live.get("reasoning")):
             live_content = str(live.get("content") or "").strip()
             live_reason = str(live.get("reasoning") or "").strip()
-            already_persisted = False
-            for m in reversed(ui_msgs):
-                if m.get("role") == "user":
-                    break
-                if m.get("role") == "assistant":
-                    mc = str(m.get("content") or "").strip()
-                    mr = str(m.get("reasoning") or "").strip()
-                    if (not live_content or live_content in mc or mc in live_content) and (not live_reason or live_reason in mr or mr in live_reason):
-                        already_persisted = True
-                    break
-            if not already_persisted:
+            if not is_live_already_persisted(ui_msgs, live_content, live_reason):
                 ui_msgs.append({
                     "id": len(ui_msgs) + 1,
                     "role": "assistant",
@@ -705,8 +716,12 @@ class MinimaxAdapter(BaseAdapter):
                     "files": [],
                 })
 
-        with _JOBS_LOCK:
-            active_jid = _SESSION_JOB.get(sid)
+        visible = ui_msgs[-250:]
+        ui_users = sum(1 for m in ui_msgs if m.get("role") == "user")
+        total_users = max(db_user_total, ui_users) if db_user_total is not None else ui_users
+        visible_users = sum(1 for m in visible if m.get("role") == "user")
+        user_turn_offset = max(0, total_users - visible_users)
+
         return 200, {
             "session": {
                 "id": sid,
@@ -716,11 +731,27 @@ class MinimaxAdapter(BaseAdapter):
                 "model": ov.get("model") or _default_minimax_model(),
                 "effort": ov.get("effort") or "high",
                 "message_count": len(ui_msgs),
+                "user_turn_offset": user_turn_offset,
                 "active_job_id": active_jid,
                 "status": "running" if active_jid else "idle",
             },
-            "messages": ui_msgs[-250:],
+            "messages": visible,
         }
+
+    def count_user_turns(self, sid: str) -> int | None:
+        dbp = self._db_path()
+        if dbp.is_file():
+            try:
+                with closing(sqlite3.connect(sqlite_ro_uri(dbp), uri=True, timeout=4.0)) as conn:
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM local_runtime_message_rows WHERE session_id=? AND role='user'",
+                        (sid,),
+                    ).fetchone()
+                if row is not None:
+                    return int(row[0] or 0)
+            except Exception:
+                pass
+        return super().count_user_turns(sid)
 
     def get_job(self, jid: str) -> tuple[int, dict[str, Any]]:
         with _JOBS_LOCK:
@@ -736,6 +767,21 @@ class MinimaxAdapter(BaseAdapter):
                 "ended_at": j.get("ended_at"),
             }
 
+    def _db_session_cwd(self, sid: str) -> str:
+        dbp = self._db_path()
+        if dbp.is_file():
+            try:
+                with closing(sqlite3.connect(sqlite_ro_uri(dbp), uri=True, timeout=3.0)) as conn:
+                    r = conn.execute(
+                        "SELECT workspace_dir FROM local_runtime_sessions WHERE session_id=?",
+                        (sid,),
+                    ).fetchone()
+                    if r and r[0]:
+                        return str(r[0]).strip()
+            except Exception:
+                pass
+        return ""
+
     def _run_turn(
         self,
         session_id: str | None,
@@ -748,7 +794,8 @@ class MinimaxAdapter(BaseAdapter):
         effort: str | None = None,
     ) -> None:
         meta = (self._load_meta().get(session_id) or {}) if session_id else {}
-        run_cwd = cwd or meta.get("cwd") or _default_cwd()
+        db_cwd = self._db_session_cwd(session_id) if (session_id and not is_new and not cwd and not meta.get("cwd")) else ""
+        run_cwd = cwd or meta.get("cwd") or db_cwd or _default_cwd()
         if not os.path.isdir(run_cwd):
             run_cwd = _default_cwd()
         run_model = (model or meta.get("model") or _default_minimax_model()).strip()
@@ -815,23 +862,20 @@ class MinimaxAdapter(BaseAdapter):
                 with _JOBS_LOCK:
                     _JOBS[job_id]["status"] = "done"
                 return
-            timer = threading.Timer(timeout_sec, lambda: kill_proc_tree(proc.pid))
+            timed_out = False
+
+            def _on_timeout() -> None:
+                nonlocal timed_out
+                timed_out = True
+                if proc is not None:
+                    kill_proc_tree(proc.pid)
+
+            timer = threading.Timer(timeout_sec, _on_timeout)
             timer.daemon = True
             timer.start()
 
-            if proc.stdin:
-                proc.stdin.write((text or "你好").encode("utf-8"))
-                proc.stdin.flush()
-                proc.stdin.close()
-
-            err_lines: list[str] = []
-
-            def _drain() -> None:
-                if proc.stderr:
-                    for rl in iter(proc.stderr.readline, b""):
-                        err_lines.append(rl.decode("utf-8", "replace").strip())
-
-            threading.Thread(target=_drain, daemon=True).start()
+            err_lines, err_thread = drain_stream_bounded(proc.stderr, maxlen=60)
+            stdin_thread = feed_stdin_async(proc, (text or "你好").encode("utf-8"))
 
             last_error_msg = ""
 
@@ -980,6 +1024,8 @@ class MinimaxAdapter(BaseAdapter):
             if aborted_now and proc.poll() is None:
                 kill_proc_tree(proc.pid)
             rc = proc.wait()
+            err_thread.join(timeout=1.0)
+            stdin_thread.join(timeout=0.5)
             final_status = "done"
             final_error = None
             with _JOBS_LOCK:
@@ -987,9 +1033,14 @@ class MinimaxAdapter(BaseAdapter):
                 if aborted:
                     _JOBS[job_id]["status"] = "done"
                     final_status = "aborted"
+                elif timed_out:
+                    _JOBS[job_id]["status"] = "error"
+                    final_error = f"回合超时（>{timeout_sec} 秒）"
+                    _JOBS[job_id]["error"] = final_error
+                    final_status = "error"
                 elif rc != 0 or last_error_msg:
                     _JOBS[job_id]["status"] = "error"
-                    final_error = last_error_msg or "\n".join(err_lines[-10:]) or f"mcode 退出码 {rc}"
+                    final_error = last_error_msg or "\n".join(list(err_lines)[-10:]) or f"mcode 退出码 {rc}"
                     _JOBS[job_id]["error"] = final_error
                     final_status = "error"
                 else:
@@ -1019,12 +1070,14 @@ class MinimaxAdapter(BaseAdapter):
                 if bs:
                     _LIVE_BUFFERS.pop(bs, None)
             end_status = "idle"
+            end_error = None
             with _JOBS_LOCK:
                 j = _JOBS.get(job_id) or {}
                 j["ended_at"] = time.time()
                 j["pid"] = None
                 if j.get("status") == "error":
                     end_status = "error"
+                    end_error = j.get("error")
                 if target_sid and _SESSION_JOB.get(target_sid) == job_id:
                     _SESSION_JOB.pop(target_sid, None)
                 for bs in bound_sids:
@@ -1033,6 +1086,7 @@ class MinimaxAdapter(BaseAdapter):
             if target_sid:
                 EVENT_BUS.publish("global", "session_status", {
                     "agent": "minimax", "session_id": target_sid, "job_id": job_id, "status": end_status,
+                    **({"error": end_error} if end_status == "error" and end_error else {}),
                 })
 
     def _enqueue(self, sid: str | None, text: str, is_new: bool = False, **kw: Any) -> tuple[int, dict[str, Any]]:
@@ -1066,13 +1120,17 @@ class MinimaxAdapter(BaseAdapter):
         file_path = str(body.get("file") or "").strip()
         if not text and not file_path:
             return 400, {"error": "消息不能为空"}
+        try:
+            model = validate_model_id(str(body.get("model") or "")) or None
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         return self._enqueue(
             None,
             text,
             is_new=True,
             cwd=str(body.get("cwd") or "").strip() or None,
             file_path=file_path,
-            model=str(body.get("model") or "").strip() or None,
+            model=model,
             effort=str(body.get("effort") or "").strip() or None,
         )
 
@@ -1081,7 +1139,10 @@ class MinimaxAdapter(BaseAdapter):
         file_path = str(body.get("file") or "").strip()
         if not text and not file_path:
             return 400, {"error": "消息不能为空"}
-        model = str(body.get("model") or "").strip() or None
+        try:
+            model = validate_model_id(str(body.get("model") or "")) or None
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         effort = str(body.get("effort") or "").strip() or None
         return self._enqueue(sid, text, is_new=False, file_path=file_path, model=model, effort=effort)
 
@@ -1126,7 +1187,10 @@ class MinimaxAdapter(BaseAdapter):
         return 200, {"ok": True, "pinned": pinned}
 
     def switch_model(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        model = str(body.get("model") or "").strip()
+        try:
+            model = validate_model_id(str(body.get("model") or ""))
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         if not model:
             return 400, {"error": "模型不能为空"}
         self._update_meta(sid, model=model)

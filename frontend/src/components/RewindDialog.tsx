@@ -2,9 +2,15 @@ import { useEffect, useRef } from 'react';
 import { FileCode2, FileText, X } from 'lucide-react';
 import type { RewindPreview } from '../types';
 
+export type RewindConfirmAction = 'fill' | 'resend' | 'files_only';
+
 interface RewindDialogProps {
   open: boolean;
-  targetContent: string;
+  mode: 'native' | 'fork';
+  intent: 'rewind' | 'regenerate';
+  priorTurnCount: number;
+  editedContent: string;
+  onEditedContentChange: (val: string) => void;
   removedCount: number;
   preview: RewindPreview | null;
   previewLoading: boolean;
@@ -13,7 +19,7 @@ interface RewindDialogProps {
   error: string;
   onRestoreFilesChange: (checked: boolean) => void;
   onClose: () => void;
-  onConfirm: () => void;
+  onConfirm: (action: RewindConfirmAction) => void;
 }
 
 function fileIconExt(path: string): boolean {
@@ -26,7 +32,11 @@ function baseName(path: string): string {
 
 export function RewindDialog({
   open,
-  targetContent,
+  mode,
+  intent,
+  priorTurnCount,
+  editedContent,
+  onEditedContentChange,
   removedCount,
   preview,
   previewLoading,
@@ -74,6 +84,22 @@ export function RewindDialog({
   const hasFiles = files.length > 0;
   const willRestoreFiles = restoreFiles && hasFiles;
 
+  const titleText =
+    intent === 'regenerate'
+      ? '重新生成回复'
+      : mode === 'native'
+        ? '撤回并编辑消息'
+        : '安全回退（分支重开 / 还原文件）';
+
+  const subtitleText =
+    mode === 'native'
+      ? willRestoreFiles
+        ? `将撤回本条及后续共 ${removedCount} 条对话记录，并同时还原选中的文件改动。`
+        : `将撤回本条及后续共 ${removedCount} 条对话记录；工作区文件保持不变。`
+      : priorTurnCount > 0
+        ? `原会话将完整保留（不修改客户端数据库）。会携带此前 ${priorTurnCount} 轮上下文开启干净分支会话${willRestoreFiles ? '，并同步还原下方文件改动' : ''}。`
+        : `原会话将完整保留（不修改客户端数据库）。将从头开启干净分支会话${willRestoreFiles ? '，并同步还原下方文件改动' : ''}。`;
+
   return (
     <dialog
       ref={dialogRef}
@@ -86,9 +112,9 @@ export function RewindDialog({
     >
       <div className="rewind-content">
         <div className="rewind-head">
-          <h2 id="rewind-dialog-title" className="rewind-title">
-            确认撤销
-          </h2>
+          <h1 id="rewind-dialog-title" className="rewind-title">
+            {titleText}
+          </h1>
           <button
             type="button"
             className="icon-btn"
@@ -100,15 +126,17 @@ export function RewindDialog({
           </button>
         </div>
 
-        <p className="rewind-subtitle">
-          {willRestoreFiles
-            ? `确认此撤销操作将执行以下更改（同时撤回本条及后续共 ${removedCount} 条对话）：`
-            : `仅会还原对话（本条及后续共 ${removedCount} 条记录）；您的文件将保持不变。`}
-        </p>
+        <p className="rewind-subtitle">{subtitleText}</p>
 
-        {targetContent ? (
-          <div className="rewind-quote mono">{targetContent}</div>
-        ) : null}
+        <textarea
+          className="rewind-edit-input mono"
+          aria-label="编辑重发内容"
+          rows={3}
+          disabled={saving}
+          value={editedContent}
+          onChange={(e) => onEditedContentChange(e.target.value)}
+          placeholder="可在此修改指令后再发送或填回输入框..."
+        />
 
         {previewLoading ? (
           <div className="rewind-note">正在扫描工作区文件变更...</div>
@@ -121,7 +149,7 @@ export function RewindDialog({
                 disabled={saving}
                 onChange={(e) => onRestoreFilesChange(e.target.checked)}
               />
-              <span>还原文件更改（{files.length} 个文件）</span>
+              <span>同时还原文件更改（{files.length} 个文件）</span>
             </label>
             <div className={`rewind-file-list${restoreFiles ? '' : ' dimmed'}`} aria-label="文件变更列表">
               {files.map((f) => {
@@ -154,7 +182,7 @@ export function RewindDialog({
           </div>
         ) : (
           <div className="rewind-note">
-            {preview?.reason || '该条未记录文件快照，仅回退对话历史（系统已自动备份原记录）。'}
+            {preview?.reason || '该条未记录文件快照，仅回退对话历史（原生撤回已自动备份原记录）。'}
           </div>
         )}
 
@@ -164,19 +192,51 @@ export function RewindDialog({
           <button
             type="button"
             className="header-pill-btn"
+            autoFocus
             disabled={saving}
             onClick={onClose}
           >
             取消
           </button>
-          <button
-            type="button"
-            className="btn-primary btn-sm btn-danger"
-            disabled={saving}
-            onClick={onConfirm}
-          >
-            {saving ? '撤回中...' : '确认撤回'}
-          </button>
+          {hasFiles ? (
+            <button
+              type="button"
+              className="header-pill-btn"
+              disabled={saving}
+              onClick={() => onConfirm('files_only')}
+            >
+              仅还原文件
+            </button>
+          ) : null}
+          {intent === 'regenerate' ? (
+            <button
+              type="button"
+              className={`btn-primary btn-sm${mode === 'native' ? ' btn-danger' : ''}`}
+              disabled={saving || !editedContent.trim()}
+              onClick={() => onConfirm('resend')}
+            >
+              {saving ? '处理中...' : mode === 'native' ? '撤回并重新生成' : '分支重新生成'}
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="header-pill-btn"
+                disabled={saving}
+                onClick={() => onConfirm('fill')}
+              >
+                {mode === 'native' ? '撤回并填回' : '分支并填回'}
+              </button>
+              <button
+                type="button"
+                className={`btn-primary btn-sm${mode === 'native' ? ' btn-danger' : ''}`}
+                disabled={saving || !editedContent.trim()}
+                onClick={() => onConfirm('resend')}
+              >
+                {saving ? '处理中...' : mode === 'native' ? '撤回并重发' : '分支并发送'}
+              </button>
+            </>
+          )}
         </div>
       </div>
     </dialog>

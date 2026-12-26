@@ -8,6 +8,7 @@ import type {
   ColorSchemeMode,
   DrawerTab,
   EffortOption,
+  ForkContextPayload,
   LastSentPayload,
   ModelGroup,
   PendingAttachment,
@@ -17,12 +18,27 @@ import type {
   SessionDetail,
   SessionQueueState,
   SessionSummary,
+  SseConnectionState,
   ToastItem,
   WorkspaceChanges,
   WorkspaceOption,
 } from './types';
-import { api, apiUrl, UnauthorizedError } from './lib/api';
-import { connectGlobalEvents, connectSessionEvents } from './lib/sse';
+import {
+  api,
+  apiUrl,
+  KNOWN_AGENT_IDS,
+  parseLocationPath,
+  setServerAgentSubpath,
+  setUnauthorizedHandler,
+  UnauthorizedError,
+} from './lib/api';
+import { connectGlobalEvents, connectSessionEvents, type SseConnection } from './lib/sse';
+import {
+  notifyTaskOutcome,
+  readAlertsEnabled,
+  requestBrowserNotificationPermission,
+  writeAlertsEnabled,
+} from './lib/alerts';
 import { setupIosViewport } from './lib/iosViewport';
 import { applyColorScheme, readStoredColorScheme, subscribeSystemTheme } from './lib/theme';
 import { LoginView } from './components/LoginView';
@@ -34,7 +50,7 @@ import type { RestoreDraftPayload } from './components/Composer';
 import { WorkspaceDrawer } from './components/WorkspaceDrawer';
 import { CommandPalette } from './components/CommandPalette';
 import { RenameDialog } from './components/RenameDialog';
-import { RewindDialog } from './components/RewindDialog';
+import { RewindDialog, type RewindConfirmAction } from './components/RewindDialog';
 
 const EMPTY_RUNNING_SET = new Set<string>();
 const EMPTY_QUEUE: SessionQueueState = {
@@ -48,19 +64,6 @@ const EMPTY_QUEUE: SessionQueueState = {
 };
 const SESSION_STORAGE_PREFIX = 'arc2-active-session:';
 
-const KNOWN_AGENT_IDS: ReadonlySet<string> = new Set([
-  'antigravity',
-  'claude',
-  'codex',
-  'deepseek',
-  'hermes',
-  'kimi',
-  'minimax',
-  'mimo',
-  'opencode',
-  'workbuddy',
-]);
-
 function readQueryParam(key: string): string {
   try {
     return new URLSearchParams(location.search).get(key) || '';
@@ -71,7 +74,7 @@ function readQueryParam(key: string): string {
 
 function getPathAgentSeg(): string {
   try {
-    return location.pathname.replace(/^\/v2\/?/, '/').split('/').filter(Boolean)[0] || '';
+    return parseLocationPath(location.pathname).agentSeg;
   } catch {
     return '';
   }
@@ -119,12 +122,11 @@ function saveSavedSession(agent: AgentId, sid: string | null): void {
 function syncUrlState(agent: AgentId, sid: string | null, isSingle: boolean): void {
   try {
     const url = new URL(location.href);
-    const rawPath = url.pathname;
-    const hasV2 = rawPath === '/v2' || rawPath.startsWith('/v2/');
-    const pathSeg = rawPath.replace(/^\/v2\/?/, '/').split('/').filter(Boolean)[0] || '';
+    const { basePrefix, agentSeg } = parseLocationPath(url.pathname);
     if (!isSingle) {
-      if (pathSeg && KNOWN_AGENT_IDS.has(pathSeg)) {
-        url.pathname = `${hasV2 ? '/v2' : ''}/${agent}/`;
+      if (agentSeg) {
+        setServerAgentSubpath(agent);
+        url.pathname = `${basePrefix}/${agent}/`;
         url.searchParams.delete('agent');
       } else {
         url.searchParams.set('agent', agent);
@@ -194,6 +196,42 @@ function messageListSignature(msgs: ChatMessage[]): string {
   return `${msgs.length}:${last?.id ?? ''}:${last?.content?.length ?? 0}:${last?.reasoning?.length ?? 0}:${Array.isArray(last?.tool_calls) ? last.tool_calls.length : 0}:${last?.streaming ? 1 : 0}`;
 }
 
+function buildForkContextPrefix(
+  allMessages: ChatMessage[],
+  targetIdx: number,
+  sourceTitle: string
+): { prefix: string; turnCount: number } {
+  const slice = targetIdx > 0 ? allMessages.slice(0, targetIdx) : [];
+  const dialogMsgs = slice.filter(
+    (m) => (m.role === 'user' || m.role === 'assistant') && Boolean((m.content || '').trim())
+  );
+  const totalUserCount = dialogMsgs.filter((m) => m.role === 'user').length;
+  if (totalUserCount === 0) return { prefix: '', turnCount: 0 };
+
+  const recent = dialogMsgs.slice(-10);
+  const lines: string[] = [];
+  let totalChars = 0;
+  let carriedUserTurns = 0;
+  for (const m of recent) {
+    const label = m.role === 'user' ? '用户' : '助手';
+    let txt = (m.content || '').trim().replace(/\s+/g, ' ');
+    if (txt.length > 320) txt = `${txt.slice(0, 320)}…`;
+    const row = `${label}: ${txt}`;
+    if (totalChars + row.length > 3000 && lines.length > 0) break;
+    lines.push(row);
+    totalChars += row.length;
+    if (m.role === 'user') carriedUserTurns += 1;
+  }
+  if (lines.length === 0) return { prefix: '', turnCount: 0 };
+  const safeTitle = (sourceTitle || '原会话').slice(0, 40);
+  const prefix = [
+    `[分支继续说明：以下为原会话「${safeTitle}」在此轮之前的关键上下文，请在此基础上继续响应用户的新指令]`,
+    ...lines,
+    '[以上为历史上下文，以下是本轮新指令]',
+  ].join('\n');
+  return { prefix, turnCount: carriedUserTurns > 0 ? carriedUserTurns : 1 };
+}
+
 export function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [authState, setAuthState] = useState<'loading' | 'login' | 'ready'>('loading');
@@ -238,13 +276,28 @@ export function App() {
   const [sessionQueue, setSessionQueue] = useState<SessionQueueState>(EMPTY_QUEUE);
   const [restoreDraft, setRestoreDraft] = useState<RestoreDraftPayload | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [tabDoneFlash, setTabDoneFlash] = useState(false);
+  const [tabDoneFlash, setTabDoneFlash] = useState<'done' | 'error' | null>(null);
+  const [globalConnState, setGlobalConnState] = useState<SseConnectionState>('connecting');
+  const [sessionConnState, setSessionConnState] = useState<SseConnectionState>('connected');
+  const [alertsEnabled, setAlertsEnabled] = useState<boolean>(() => readAlertsEnabled());
+  const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
+  const [activeToolStatus, setActiveToolStatus] = useState<{ name: string; status: string } | null>(null);
+  const [forkContext, setForkContext] = useState<ForkContextPayload | null>(null);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<{ sid: string; title: string } | null>(null);
-  const [rewindTarget, setRewindTarget] = useState<{ msg: ChatMessage; removedCount: number; turnIndex: number } | null>(null);
+  const [rewindTarget, setRewindTarget] = useState<{
+    msg: ChatMessage;
+    msgIndex: number;
+    removedCount: number;
+    turnIndex: number;
+    mode: 'native' | 'fork';
+    intent: 'rewind' | 'regenerate';
+    priorTurnCount: number;
+  } | null>(null);
+  const [rewindEditedText, setRewindEditedText] = useState('');
   const [rewindPreview, setRewindPreview] = useState<RewindPreview | null>(null);
   const [rewindPreviewLoading, setRewindPreviewLoading] = useState(false);
   const [restoreFiles, setRestoreFiles] = useState(false);
@@ -263,6 +316,11 @@ export function App() {
   drawerOpenRef.current = drawerOpen;
   const drawerTabRef = useRef(drawerTab);
   drawerTabRef.current = drawerTab;
+  const forkContextRef = useRef(forkContext);
+  forkContextRef.current = forkContext;
+  const globalSseRef = useRef<SseConnection | null>(null);
+  const sessionSseRef = useRef<SseConnection | null>(null);
+  const lastAlertKeyRef = useRef('');
   const metaAbortRef = useRef<AbortController | null>(null);
   const sessionsAbortRef = useRef<AbortController | null>(null);
   const lastFocusSyncRef = useRef(0);
@@ -278,19 +336,148 @@ export function App() {
     msg: ChatMessage;
     baseUserCount: number;
   } | null>(null);
-  const pendingNewJobRef = useRef<{ agent: AgentId; jobId: string; aborted: boolean } | null>(null);
+  const pendingNewJobRef = useRef<{
+    seq: number;
+    agent: AgentId;
+    jobId: string;
+    aborted: boolean;
+    cancelled: boolean;
+  } | null>(null);
+  const newJobSeqRef = useRef(0);
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
+  const agentsRef = useRef(agents);
+  agentsRef.current = agents;
+  const brandsRef = useRef(config?.brands);
+  brandsRef.current = config?.brands;
   const changesSeqRef = useRef(0);
   const rewindPreviewSeqRef = useRef(0);
   const authCheckInFlightRef = useRef(false);
+
+  const resetToLogin = useCallback((opts?: { clearUrlSession?: boolean }) => {
+    if (pendingNewJobRef.current) {
+      pendingNewJobRef.current.cancelled = true;
+      pendingNewJobRef.current = null;
+    }
+    pendingOptimisticRef.current = null;
+    if (metaAbortRef.current) {
+      metaAbortRef.current.abort();
+      metaAbortRef.current = null;
+    }
+    if (sessionsAbortRef.current) {
+      sessionsAbortRef.current.abort();
+      sessionsAbortRef.current = null;
+    }
+    setBooted(false);
+    setAgents([]);
+    if (opts?.clearUrlSession) {
+      try {
+        const url = new URL(location.href);
+        url.searchParams.delete('session');
+        window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+      } catch {
+        // ignore
+      }
+    }
+    setActiveSessionId(null);
+    setSessionDetail(null);
+    setMessages([]);
+    setSessions([]);
+    setSessionLoading(false);
+    setLiveText('');
+    setLiveReasoning('');
+    setIsSessionRunning(false);
+    setIsExternalRunning(false);
+    setSessionError('');
+    setRunStartedAt(null);
+    setActiveToolStatus(null);
+    wasRunningRef.current = false;
+    setTabDoneFlash(null);
+    setForkContext(null);
+    lastMsgSigRef.current = '';
+    setChanges(null);
+    setPreviewTarget(null);
+    setDrawerOpen(false);
+    setCmdOpen(false);
+    setRenameTarget(null);
+    setRewindTarget(null);
+    setRewindEditedText('');
+    setRewindPreview(null);
+    setRewindPreviewLoading(false);
+    setRewindError('');
+    setRestoreFiles(false);
+    setSessionQueue(EMPTY_QUEUE);
+    lastQueuePausedReasonRef.current = '';
+    setAuthMethod('');
+    setAuthState('login');
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => resetToLogin());
+    return () => setUnauthorizedHandler(null);
+  }, [resetToLogin]);
+
+  const handleNewChat = useCallback(() => {
+    if (pendingNewJobRef.current) {
+      pendingNewJobRef.current.cancelled = true;
+      pendingNewJobRef.current = null;
+    }
+    pendingOptimisticRef.current = null;
+    wasRunningRef.current = false;
+    if (filterKeyRef.current === 'archived') {
+      setFilterKey('');
+    }
+    setActiveSessionId(null);
+    setSessionDetail(null);
+    setMessages([]);
+    setSessionLoading(false);
+    setLiveText('');
+    setLiveReasoning('');
+    setIsSessionRunning(false);
+    setIsExternalRunning(false);
+    setSessionError('');
+    setRunStartedAt(null);
+    setActiveToolStatus(null);
+    setForkContext(null);
+    lastMsgSigRef.current = '';
+    setChanges(null);
+    setSessionQueue(EMPTY_QUEUE);
+    lastQueuePausedReasonRef.current = '';
+    setRenameTarget(null);
+    setRewindTarget(null);
+    setRewindEditedText('');
+    setRewindPreview(null);
+    setRewindPreviewLoading(false);
+    setRewindError('');
+    setRestoreFiles(false);
+  }, []);
+
+  const handleSelectSession = useCallback((sid: string) => {
+    if (sid === activeSessionIdRef.current) return;
+    if (pendingNewJobRef.current) {
+      pendingNewJobRef.current.cancelled = true;
+      pendingNewJobRef.current = null;
+    }
+    setRenameTarget(null);
+    setRewindTarget(null);
+    setRewindEditedText('');
+    setRewindPreview(null);
+    setRewindPreviewLoading(false);
+    setRewindError('');
+    setRestoreFiles(false);
+    setForkContext(null);
+    setRunStartedAt(null);
+    setActiveToolStatus(null);
+    setActiveSessionId(sid);
+  }, []);
+
   const checkAuthAndRedirect = useCallback(() => {
     if (authCheckInFlightRef.current) return;
     authCheckInFlightRef.current = true;
     void api
       .getMe()
       .then((me) => {
-        if (!me.authenticated) setAuthState('login');
+        if (!me.authenticated) resetToLogin();
       })
       .catch(() => {
         // ignore transient network errors
@@ -298,7 +485,7 @@ export function App() {
       .finally(() => {
         authCheckInFlightRef.current = false;
       });
-  }, []);
+  }, [resetToLogin]);
   const mergeWithOptimistic = useCallback(
     (agent: AgentId, sid: string, incoming: ChatMessage[]): ChatMessage[] => {
       const p = pendingOptimisticRef.current;
@@ -430,26 +617,37 @@ export function App() {
         ? `${meta.label} Remote`
         : `${meta.label} · ARC`
       : 'Agent Remote Control';
-    const prefix = isSessionRunning ? '● ' : tabDoneFlash ? '✓ ' : '';
+    const prefix = isSessionRunning
+      ? '● '
+      : tabDoneFlash === 'error'
+        ? '✕ '
+        : tabDoneFlash === 'done'
+          ? '✓ '
+          : '';
     document.title = `${prefix}${baseTitle}`;
     const iconMap = (window as { __ARC_ICONS__?: Record<string, string> }).__ARC_ICONS__ || {};
     const iconHref = meta?.icon || iconMap[activeAgent] || `icons/${activeAgent}.png`;
     updateFavicon(iconHref);
   }, [authState, activeAgent, agents, config, isSessionRunning, tabDoneFlash]);
 
-  // Tab status indicator when running / completed in background
+  // Tab status indicator & elapsed timer tracking when running
   useEffect(() => {
     if (isSessionRunning) {
       wasRunningRef.current = true;
-      setTabDoneFlash(false);
-    } else if (wasRunningRef.current) {
-      wasRunningRef.current = false;
-      if (document.hidden) setTabDoneFlash(true);
+      setTabDoneFlash(null);
+      setRunStartedAt((prev) => prev ?? Date.now());
+    } else {
+      setRunStartedAt(null);
+      setActiveToolStatus(null);
+      if (wasRunningRef.current) {
+        wasRunningRef.current = false;
+        if (document.hidden) setTabDoneFlash('done');
+      }
     }
   }, [isSessionRunning]);
 
   useEffect(() => {
-    const clearDone = () => setTabDoneFlash(false);
+    const clearDone = () => setTabDoneFlash(null);
     document.addEventListener('visibilitychange', clearDone);
     window.addEventListener('focus', clearDone);
     return () => {
@@ -473,25 +671,14 @@ export function App() {
         e.preventDefault();
         setCmdOpen((v) => !v);
       } else if ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === 'n') {
+        if (document.querySelector('dialog[open]')) return;
         e.preventDefault();
-        pendingNewJobRef.current = null;
-        setActiveSessionId(null);
-        setSessionDetail(null);
-        setMessages([]);
-        setSessionLoading(false);
-        setLiveText('');
-        setLiveReasoning('');
-        setIsSessionRunning(false);
-        setIsExternalRunning(false);
-        setSessionError('');
-        pendingOptimisticRef.current = null;
-        lastMsgSigRef.current = '';
-        setChanges(null);
+        handleNewChat();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [authState]);
+  }, [authState, handleNewChat]);
 
   // Bootstrap config & auth
   useEffect(() => {
@@ -552,9 +739,9 @@ export function App() {
     } catch (err) {
       if (ac.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
       if (seq !== metaSeqRef.current) return;
-      if (err instanceof UnauthorizedError) setAuthState('login');
+      if (err instanceof UnauthorizedError) resetToLogin();
     }
-  }, []);
+  }, [resetToLogin]);
 
   const loadSessions = useCallback(
     async (agentId: AgentId, q: string, f: string, opts?: { silent?: boolean }) => {
@@ -572,14 +759,14 @@ export function App() {
       } catch (err) {
         if (ac.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
         if (seq !== sessionsSeqRef.current) return;
-        if (err instanceof UnauthorizedError) setAuthState('login');
+        if (err instanceof UnauthorizedError) resetToLogin();
       } finally {
         if (seq === sessionsSeqRef.current && !ac.signal.aborted) {
           setSessionsLoading(false);
         }
       }
     },
-    []
+    [resetToLogin]
   );
 
   const refreshAgents = useCallback(async () => {
@@ -587,9 +774,9 @@ export function App() {
       const res = await api.getAgents();
       setAgents(sortAgentList(res.agents || []));
     } catch (err) {
-      if (err instanceof UnauthorizedError) setAuthState('login');
+      if (err instanceof UnauthorizedError) resetToLogin();
     }
-  }, []);
+  }, [resetToLogin]);
 
   // Load agents once authenticated
   useEffect(() => {
@@ -638,14 +825,14 @@ export function App() {
         setActiveSessionId(restoredSid);
         setBooted(true);
       } catch (err) {
-        if (err instanceof UnauthorizedError) setAuthState('login');
+        if (err instanceof UnauthorizedError) resetToLogin();
       }
     };
     void boot();
     return () => {
       cancelled = true;
     };
-  }, [authState]);
+  }, [authState, resetToLogin]);
 
   // Reload models & workspaces only when switching agent
   useEffect(() => {
@@ -673,7 +860,8 @@ export function App() {
   useEffect(() => {
     if (authState !== 'ready' || agents.length === 0) return;
     let sessionsDebounceTimer: number | null = null;
-    const disconnect = connectGlobalEvents(activeAgent, {
+    const conn = connectGlobalEvents(activeAgent, {
+      onStateChange: setGlobalConnState,
       onEvent: (ev, data) => {
         if (ev === 'connected') {
           const activeMap = (data.active || {}) as Record<string, string[]>;
@@ -714,9 +902,11 @@ export function App() {
       },
       onAuthCheck: checkAuthAndRedirect,
     });
+    globalSseRef.current = conn;
     return () => {
       if (sessionsDebounceTimer !== null) window.clearTimeout(sessionsDebounceTimer);
-      disconnect();
+      if (globalSseRef.current === conn) globalSseRef.current = null;
+      conn.close();
     };
   }, [authState, agents.length, activeAgent, loadSessions, checkAuthAndRedirect]);
 
@@ -746,6 +936,7 @@ export function App() {
   useEffect(() => {
     if (authState !== 'ready' || !activeSessionId) {
       setSessionLoading(false);
+      setSessionConnState('connected');
       return;
     }
     let cancelled = false;
@@ -764,6 +955,7 @@ export function App() {
       pendingNow.agent === activeAgent &&
       pendingNow.sid === activeSessionId;
     if (keepOptimistic && pendingNow) {
+      setSessionDetail(null);
       setMessages([pendingNow.msg]);
       setSessionLoading(false);
       setIsSessionRunning(true);
@@ -771,6 +963,9 @@ export function App() {
       if (pendingNow && pendingNow.sid !== activeSessionId) {
         pendingOptimisticRef.current = null;
       }
+      wasRunningRef.current = false;
+      setSessionDetail(null);
+      setIsSessionRunning(false);
       setMessages([]);
       setSessionLoading(true);
     }
@@ -788,11 +983,13 @@ export function App() {
       }, 800);
     };
 
-    const applySessionMeta = (sess: SessionDetail) => {
+    const applySessionMeta = (sess: SessionDetail, keepRunning = false) => {
       setSessionDetail(sess);
       const arcRunning = Boolean(sess.active_job_id);
       const extRunning = Boolean(sess.external_running) || (sess.status === 'running' && !arcRunning);
-      setIsSessionRunning(arcRunning);
+      if (!keepRunning || arcRunning) {
+        setIsSessionRunning(arcRunning);
+      }
       setIsExternalRunning(extRunning);
       const prev = lastAppliedMetaRef.current;
       const sameSid = prev.sid === sess.id;
@@ -818,55 +1015,40 @@ export function App() {
       const clearLive = Boolean(opts?.clearLive);
       try {
         const res = await api.getSession(activeAgent, activeSessionId);
-        if (cancelled) {
-          if (clearLive) {
-            setLiveText('');
-            setLiveReasoning('');
-          }
-          return;
-        }
-        if (seq !== refreshSeq) {
-          if (clearLive) {
-            pendingOptimisticRef.current = null;
-            setLiveText('');
-            setLiveReasoning('');
-            setIsSessionRunning(false);
-          }
+        if (cancelled || seq !== refreshSeq) {
           return;
         }
         gotInitialSnapshot = true;
-        applySessionMeta(res.session);
-        if (res.queue) applySessionQueue(res.queue);
         const msgs = mergeWithOptimistic(activeAgent, activeSessionId, res.messages || []);
+        const pOpt = pendingOptimisticRef.current;
+        const hasPendingSend = Boolean(
+          pOpt && pOpt.agent === activeAgent && (pOpt.sid === null || pOpt.sid === activeSessionId)
+        );
+        applySessionMeta(res.session, hasPendingSend && !clearLive);
+        if (res.queue) applySessionQueue(res.queue);
         const sig = messageListSignature(msgs);
         lastMsgSigRef.current = sig;
         prevMsgSig = sig;
         if (clearLive) {
-          pendingOptimisticRef.current = null;
-          setLiveText('');
-          setLiveReasoning('');
-          setIsSessionRunning(Boolean(res.session.active_job_id));
-        }
-        setMessages(msgs);
-      } catch (err) {
-        if (cancelled) {
-          if (clearLive) {
-            setLiveText('');
-            setLiveReasoning('');
-          }
-          return;
-        }
-        if (seq !== refreshSeq) {
-          if (clearLive) {
+          if (!res.session.active_job_id) {
             pendingOptimisticRef.current = null;
             setLiveText('');
             setLiveReasoning('');
             setIsSessionRunning(false);
+          } else {
+            setIsSessionRunning(true);
           }
+        }
+        setMessages(msgs);
+      } catch (err) {
+        if (cancelled || seq !== refreshSeq) {
           return;
         }
-        if (err instanceof UnauthorizedError) setAuthState('login');
-        if (!gotInitialSnapshot && !(err instanceof UnauthorizedError)) {
+        if (err instanceof UnauthorizedError) {
+          resetToLogin();
+          return;
+        }
+        if (!gotInitialSnapshot) {
           const msg = err instanceof Error ? err.message : '';
           if (/不存在|not found|404/i.test(msg)) {
             saveSavedSession(activeAgent, null);
@@ -898,7 +1080,8 @@ export function App() {
 
     void refreshChanges(activeAgent, activeSessionId);
 
-    const disconnect = connectSessionEvents(activeAgent, activeSessionId, {
+    const conn = connectSessionEvents(activeAgent, activeSessionId, {
+      onStateChange: setSessionConnState,
       onEvent: (ev, data) => {
         if (cancelled) return;
         if (ev === 'snapshot') {
@@ -918,8 +1101,19 @@ export function App() {
           );
           const isInitial = !gotInitialSnapshot;
           gotInitialSnapshot = true;
+          const pOpt = pendingOptimisticRef.current;
+          const hasPendingSend = Boolean(
+            pOpt && pOpt.agent === activeAgent && (pOpt.sid === null || pOpt.sid === activeSessionId)
+          );
           if (snapSess) {
-            applySessionMeta(snapSess);
+            applySessionMeta(snapSess, hasPendingSend);
+            const arcRunning = Boolean(snapSess.active_job_id);
+            const extRunning =
+              Boolean(snapSess.external_running) || (snapSess.status === 'running' && !arcRunning);
+            if (!arcRunning && !extRunning && !hasPendingSend) {
+              setLiveText('');
+              setLiveReasoning('');
+            }
           }
           if (data.queue) {
             applySessionQueue(data.queue as SessionQueueState);
@@ -939,9 +1133,11 @@ export function App() {
         if (ev === 'status') {
           const arcRunning = Boolean(data.active_job_id) || data.status === 'running';
           setIsSessionRunning(arcRunning);
+          if (arcRunning) setSessionError('');
           return;
         }
         if (ev === 'text_delta') {
+          setActiveToolStatus(null);
           setLiveText(String(data.content || ''));
           return;
         }
@@ -949,8 +1145,20 @@ export function App() {
           setLiveReasoning(String(data.reasoning || ''));
           return;
         }
-        if (ev === 'session_updated' || ev === 'tool_event') {
+        if (ev === 'tool_event') {
+          const tname = String(data.name || '').trim();
+          const tstatus = String(data.status || 'running').trim();
+          if (tname) {
+            setActiveToolStatus({ name: tname, status: tstatus });
+          }
           scheduleRefreshFull();
+          return;
+        }
+        if (ev === 'session_updated') {
+          scheduleRefreshFull();
+          if (data.files_restored) {
+            void refreshChanges(activeAgent, activeSessionId);
+          }
           return;
         }
         if (ev === 'queue_updated') {
@@ -962,6 +1170,18 @@ export function App() {
             window.clearTimeout(refreshTimer);
             refreshTimer = null;
           }
+          setActiveToolStatus(null);
+          const agentTitle =
+            agentsRef.current.find((a) => a.id === activeAgent)?.label ||
+            brandsRef.current?.find((b) => b.id === activeAgent)?.label ||
+            activeAgent;
+          const sessTitle =
+            sessionDetailRef.current?.title ||
+            sessionsRef.current.find((s) => s.id === activeSessionId)?.title ||
+            '当前会话';
+          const outcomeStatus = String(data.status || ev);
+          const alertKey = `${activeAgent}:${activeSessionId}:${ev}:${outcomeStatus}:${Math.floor(Date.now() / 1500)}`;
+
           if (ev === 'error') {
             pendingOptimisticRef.current = null;
             setIsSessionRunning(false);
@@ -969,10 +1189,22 @@ export function App() {
             setLiveReasoning('');
             const errText = String(data.error || '').trim();
             if (errText) setSessionError(errText);
+            if (document.hidden) setTabDoneFlash('error');
+            if (lastAlertKeyRef.current !== alertKey) {
+              lastAlertKeyRef.current = alertKey;
+              notifyTaskOutcome('error', `${agentTitle} 执行出错`, `${sessTitle}：${errText || '任务失败'}`);
+            }
             void refreshFull();
             void refreshChanges(activeAgent, activeSessionId);
           } else {
             setSessionError('');
+            if (outcomeStatus !== 'aborted') {
+              if (document.hidden) setTabDoneFlash('done');
+              if (lastAlertKeyRef.current !== alertKey) {
+                lastAlertKeyRef.current = alertKey;
+                notifyTaskOutcome('done', `${agentTitle} 已完成回复`, sessTitle);
+              }
+            }
             void refreshFull({ clearLive: true });
             void refreshChanges(activeAgent, activeSessionId);
           }
@@ -985,14 +1217,16 @@ export function App() {
       },
       onAuthCheck: checkAuthAndRedirect,
     });
+    sessionSseRef.current = conn;
 
     return () => {
       cancelled = true;
       if (refreshTimer !== null) window.clearTimeout(refreshTimer);
       if (changesTimer !== null) window.clearTimeout(changesTimer);
-      disconnect();
+      if (sessionSseRef.current === conn) sessionSseRef.current = null;
+      conn.close();
     };
-  }, [authState, activeAgent, activeSessionId, refreshChanges, config?.mode, applySessionQueue, checkAuthAndRedirect]);
+  }, [authState, activeAgent, activeSessionId, refreshChanges, config?.mode, applySessionQueue, checkAuthAndRedirect, resetToLogin]);
 
   // Visibility / Focus silent sync fallback
   useEffect(() => {
@@ -1024,13 +1258,17 @@ export function App() {
         const arcRunning = Boolean(sess.active_job_id);
         const extRunning =
           Boolean(sess.external_running) || (sess.status === 'running' && !arcRunning);
+        const nextMsgs = mergeWithOptimistic(ag, sid, res.messages || []);
         const pOpt = pendingOptimisticRef.current;
         const hasPendingSend = Boolean(pOpt && pOpt.agent === ag && (pOpt.sid === null || pOpt.sid === sid));
         if (!hasPendingSend) {
           setIsSessionRunning(arcRunning);
+          if (!arcRunning && !extRunning) {
+            setLiveText('');
+            setLiveReasoning('');
+          }
         }
         setIsExternalRunning(extRunning);
-        const nextMsgs = mergeWithOptimistic(ag, sid, res.messages || []);
         const nextSig = messageListSignature(nextMsgs);
         if (nextSig !== lastMsgSigRef.current) {
           setMessages(nextMsgs);
@@ -1041,7 +1279,7 @@ export function App() {
           void refreshChanges(ag, sid);
         }
       } catch (err) {
-        if (err instanceof UnauthorizedError) setAuthState('login');
+        if (err instanceof UnauthorizedError) resetToLogin();
       }
     };
     const onVisibility = () => {
@@ -1056,7 +1294,7 @@ export function App() {
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('focus', onFocus);
     };
-  }, [authState, loadSessions, refreshChanges, applySessionQueue]);
+  }, [authState, loadSessions, refreshChanges, applySessionQueue, resetToLogin]);
 
   const currentAgentMeta = useMemo(
     () => agents.find((a) => a.id === activeAgent),
@@ -1085,8 +1323,12 @@ export function App() {
 
   const handleSwitchAgent = (id: AgentId) => {
     if (id === activeAgent) return;
+    if (pendingNewJobRef.current) {
+      pendingNewJobRef.current.cancelled = true;
+      pendingNewJobRef.current = null;
+    }
     pendingOptimisticRef.current = null;
-    pendingNewJobRef.current = null;
+    wasRunningRef.current = false;
     localStorage.setItem('arc2-active-agent', id);
     setSessionsLoading(true);
     setActiveAgent(id);
@@ -1110,35 +1352,39 @@ export function App() {
     setIsSessionRunning(false);
     setIsExternalRunning(false);
     setSessionError('');
+    setRunStartedAt(null);
+    setActiveToolStatus(null);
+    setForkContext(null);
     lastMsgSigRef.current = '';
     setSessionQueue(EMPTY_QUEUE);
     lastQueuePausedReasonRef.current = '';
+    setRenameTarget(null);
     setRewindTarget(null);
+    setRewindEditedText('');
+    setRewindPreview(null);
+    setRewindPreviewLoading(false);
     setRewindError('');
+    setRestoreFiles(false);
   };
 
-  const handleNewChat = () => {
-    pendingOptimisticRef.current = null;
-    pendingNewJobRef.current = null;
-    setActiveSessionId(null);
-    setSessionDetail(null);
-    setMessages([]);
-    setSessionLoading(false);
-    setLiveText('');
-    setLiveReasoning('');
-    setIsSessionRunning(false);
-    setIsExternalRunning(false);
-    setSessionError('');
-    lastMsgSigRef.current = '';
-    setChanges(null);
-    setSessionQueue(EMPTY_QUEUE);
-    lastQueuePausedReasonRef.current = '';
-    setRewindTarget(null);
-    setRewindError('');
-  };
-
-  const handleSend = async (text: string, atts: PendingAttachment[]) => {
+  const handleSend = async (
+    text: string,
+    atts: PendingAttachment[],
+    overrideOpts?: { forceNew?: boolean; cwd?: string; prefix?: string }
+  ) => {
     const sentAgent = activeAgent;
+    const isForceNew = Boolean(overrideOpts?.forceNew);
+    const targetSid = isForceNew ? null : activeSessionId;
+    const activeFork = !targetSid ? forkContextRef.current : null;
+    const effectivePrefix =
+      overrideOpts?.prefix !== undefined
+        ? overrideOpts.prefix
+        : activeFork && activeFork.agent === sentAgent
+          ? activeFork.prefix
+          : '';
+    const payloadText = effectivePrefix && text ? `${effectivePrefix}\n\n${text}` : effectivePrefix || text;
+    const effCwd = overrideOpts?.cwd ?? selectedWorkspace;
+
     setSessionError('');
     const imgAtt = atts.find((a) => a.is_image);
     const fileAtt = atts.find((a) => !a.is_image);
@@ -1160,11 +1406,30 @@ export function App() {
     };
     lastSentRef.current = {
       agent: sentAgent,
-      sid: activeSessionId || '',
+      sid: targetSid || '',
       payload: sentPayload,
     };
 
-    if (!activeSessionId) {
+    if (!targetSid) {
+      if (pendingNewJobRef.current) {
+        pendingNewJobRef.current.cancelled = true;
+      }
+      const pj = {
+        seq: ++newJobSeqRef.current,
+        agent: sentAgent,
+        jobId: '',
+        aborted: false,
+        cancelled: false,
+      };
+      pendingNewJobRef.current = pj;
+      const isStale = () =>
+        pj.aborted ||
+        pj.cancelled ||
+        pendingNewJobRef.current !== pj ||
+        activeAgentRef.current !== sentAgent ||
+        activeSessionIdRef.current !== null;
+
+      setForkContext(null);
       setIsSessionRunning(true);
       pendingOptimisticRef.current = {
         agent: sentAgent,
@@ -1172,72 +1437,94 @@ export function App() {
         msg: optimisticMsg,
         baseUserCount: 0,
       };
-      pendingNewJobRef.current = null;
       setMessages([optimisticMsg]);
-      const prevIds = new Set(sessionsRef.current.map((s) => s.id));
+      const pollFilter = filterKeyRef.current === 'archived' ? '' : filterKeyRef.current;
+      let prevIds: Set<string> | null =
+        !searchQueryRef.current.trim() && filterKeyRef.current !== 'archived'
+          ? new Set(sessionsRef.current.map((s) => s.id))
+          : null;
       try {
+        if (prevIds === null) {
+          try {
+            const baseList = await api.listSessions(sentAgent, '', pollFilter);
+            if (isStale()) {
+              if (pendingNewJobRef.current === pj) pendingNewJobRef.current = null;
+              return;
+            }
+            prevIds = new Set((baseList.sessions || []).map((s) => s.id));
+          } catch (err) {
+            if (err instanceof UnauthorizedError) throw err;
+            prevIds = null;
+          }
+        }
         const res = await api.newConversation(sentAgent, {
-          text,
+          text: payloadText,
           model: selectedModel,
           effort: selectedEffort,
           permission_mode: selectedPermission,
-          cwd: selectedWorkspace,
+          cwd: effCwd,
           image: imgAtt?.path || '',
           image_name: imgAtt?.name || '',
           file: fileAtt?.path || '',
           file_name: fileAtt?.name || '',
         });
-        if (activeAgentRef.current !== sentAgent) return;
+        pj.jobId = res.job_id || '';
+        if (pj.aborted) {
+          if (res.session_id) {
+            void api.abortSession(sentAgent, res.session_id).catch(() => {});
+          } else if (res.job_id) {
+            void api.abortJob(sentAgent, res.job_id).catch(() => {});
+          }
+          if (pendingNewJobRef.current === pj) pendingNewJobRef.current = null;
+          return;
+        }
+        if (isStale()) {
+          if (pendingNewJobRef.current === pj) pendingNewJobRef.current = null;
+          return;
+        }
         if (res.session_id) {
           lastSentRef.current = { agent: sentAgent, sid: res.session_id, payload: sentPayload };
           if (pendingOptimisticRef.current && pendingOptimisticRef.current.agent === sentAgent) {
             pendingOptimisticRef.current.sid = res.session_id;
           }
-          pendingNewJobRef.current = null;
-          if (activeSessionIdRef.current === null) {
-            setActiveSessionId(res.session_id);
-          }
+          if (pendingNewJobRef.current === pj) pendingNewJobRef.current = null;
+          setActiveSessionId(res.session_id);
         } else {
-          const pj = { agent: sentAgent, jobId: res.job_id || '', aborted: false };
-          if (res.job_id) {
-            pendingNewJobRef.current = pj;
-          }
-          const isAborted = () => pj.aborted || pendingNewJobRef.current?.aborted === true;
           let found = false;
           for (let i = 0; i < 60; i++) {
-            if (isAborted() || activeAgentRef.current !== sentAgent) {
+            if (isStale()) {
               if (pj.aborted && res.job_id) {
                 const lateJob = await api.getJob(sentAgent, res.job_id).catch(() => null);
                 if (lateJob?.session_id) {
                   void api.abortSession(sentAgent, lateJob.session_id).catch(() => {});
                 }
               }
-              pendingNewJobRef.current = null;
+              if (pendingNewJobRef.current === pj) pendingNewJobRef.current = null;
               return;
             }
             await new Promise((r) => setTimeout(r, 750));
-            if (isAborted() || activeAgentRef.current !== sentAgent) {
+            if (isStale()) {
               if (pj.aborted && res.job_id) {
                 const lateJob = await api.getJob(sentAgent, res.job_id).catch(() => null);
                 if (lateJob?.session_id) {
                   void api.abortSession(sentAgent, lateJob.session_id).catch(() => {});
                 }
               }
-              pendingNewJobRef.current = null;
+              if (pendingNewJobRef.current === pj) pendingNewJobRef.current = null;
               return;
             }
             const job = res.job_id
               ? await api.getJob(sentAgent, res.job_id).catch(() => null)
               : null;
-            if (isAborted() || activeAgentRef.current !== sentAgent) {
+            if (isStale()) {
               if (pj.aborted && job?.session_id) {
                 void api.abortSession(sentAgent, job.session_id).catch(() => {});
               }
-              pendingNewJobRef.current = null;
+              if (pendingNewJobRef.current === pj) pendingNewJobRef.current = null;
               return;
             }
             if (job?.status === 'error') {
-              pendingNewJobRef.current = null;
+              if (pendingNewJobRef.current === pj) pendingNewJobRef.current = null;
               throw new Error(job.error || '任务执行失败');
             }
             if (job?.session_id) {
@@ -1245,51 +1532,52 @@ export function App() {
               if (pendingOptimisticRef.current && pendingOptimisticRef.current.agent === sentAgent) {
                 pendingOptimisticRef.current.sid = job.session_id;
               }
-              pendingNewJobRef.current = null;
-              if (activeSessionIdRef.current === null) {
-                setActiveSessionId(job.session_id);
-              }
+              if (pendingNewJobRef.current === pj) pendingNewJobRef.current = null;
+              setActiveSessionId(job.session_id);
               lastSentRef.current = { agent: sentAgent, sid: job.session_id, payload: sentPayload };
               found = true;
               break;
             }
             if (!job || i % 2 === 1 || job.status === 'done') {
-              const lr = await api.listSessions(sentAgent, '', filterKeyRef.current);
-              if (isAborted() || activeAgentRef.current !== sentAgent) {
-                pendingNewJobRef.current = null;
+              const lr = await api.listSessions(sentAgent, '', pollFilter);
+              if (isStale()) {
+                if (pendingNewJobRef.current === pj) pendingNewJobRef.current = null;
                 return;
               }
               const list = lr.sessions || [];
-              if (!searchQueryRef.current.trim()) {
+              if (!searchQueryRef.current.trim() && filterKeyRef.current !== 'archived') {
                 setSessions(list);
               }
-              const fresh = list.find((s) => !prevIds.has(s.id)) || null;
+              const baselineIds = prevIds;
+              const fresh = baselineIds ? list.find((s) => !baselineIds.has(s.id)) || null : null;
               if (fresh) {
                 if (pendingOptimisticRef.current && pendingOptimisticRef.current.agent === sentAgent) {
                   pendingOptimisticRef.current.sid = fresh.id;
                 }
-                pendingNewJobRef.current = null;
-                if (activeSessionIdRef.current === null) {
-                  setActiveSessionId(fresh.id);
-                }
+                if (pendingNewJobRef.current === pj) pendingNewJobRef.current = null;
+                setActiveSessionId(fresh.id);
                 lastSentRef.current = { agent: sentAgent, sid: fresh.id, payload: sentPayload };
                 found = true;
                 break;
               }
             }
             if (job?.status === 'done') {
-              pendingNewJobRef.current = null;
+              if (pendingNewJobRef.current === pj) pendingNewJobRef.current = null;
               throw new Error('任务已结束，但未检测到新会话');
             }
           }
-          pendingNewJobRef.current = null;
-          if (!found && activeAgentRef.current === sentAgent) {
+          if (pendingNewJobRef.current === pj) pendingNewJobRef.current = null;
+          if (!found && !isStale()) {
             throw new Error('等待后台启动会话超时，请稍后刷新左侧列表查看');
           }
         }
       } catch (err) {
-        pendingNewJobRef.current = null;
-        if (activeAgentRef.current === sentAgent) {
+        if (pendingNewJobRef.current === pj) pendingNewJobRef.current = null;
+        if (err instanceof UnauthorizedError) {
+          resetToLogin();
+          return;
+        }
+        if (activeAgentRef.current === sentAgent && activeSessionIdRef.current === null && !pj.cancelled) {
           pendingOptimisticRef.current = null;
           setIsSessionRunning(false);
           setMessages((prev) => prev.filter((m) => m.id !== tempId));
@@ -1299,20 +1587,20 @@ export function App() {
       return;
     }
 
-    const originSid = activeSessionId;
+    const originSid = targetSid;
     const baseUserCount = messages.filter(
       (m) => m.role === 'user' && !String(m.id).startsWith('temp-')
     ).length;
     pendingOptimisticRef.current = {
       agent: sentAgent,
-      sid: activeSessionId,
+      sid: targetSid,
       msg: optimisticMsg,
       baseUserCount,
     };
     setIsSessionRunning(true);
     setMessages((prev) => [...prev, optimisticMsg]);
     try {
-      await api.sendMessage(sentAgent, activeSessionId, {
+      await api.sendMessage(sentAgent, targetSid, {
         text,
         permission_mode: selectedPermission,
         image: imgAtt?.path || '',
@@ -1321,6 +1609,10 @@ export function App() {
         file_name: fileAtt?.name || '',
       });
     } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        resetToLogin();
+        return;
+      }
       if (activeAgentRef.current === sentAgent && activeSessionIdRef.current === originSid) {
         pendingOptimisticRef.current = null;
         setIsSessionRunning(false);
@@ -1338,11 +1630,15 @@ export function App() {
       let res: Awaited<ReturnType<typeof api.abortSession>> | null = null;
       try {
         res = await api.abortSession(ag, sid);
-      } catch {
-        // ignore
+      } catch (err) {
+        if (err instanceof UnauthorizedError) return;
       }
-      if (res?.queue) setSessionQueue(res.queue);
-      setIsSessionRunning(false);
+      if (activeAgentRef.current === ag && activeSessionIdRef.current === sid) {
+        if (res?.queue) setSessionQueue(res.queue);
+        setIsSessionRunning(false);
+        setLiveText('');
+        setLiveReasoning('');
+      }
       let sent: LastSentPayload | null = res?.last_sent || null;
       if (!sent && lastSentRef.current && lastSentRef.current.agent === ag && lastSentRef.current.sid === sid) {
         sent = lastSentRef.current.payload;
@@ -1398,10 +1694,49 @@ export function App() {
     const pj = pendingNewJobRef.current;
     if (pj && pj.agent === ag) {
       pj.aborted = true;
-      await api.abortJob(ag, pj.jobId).catch(() => {});
+      if (pj.jobId) {
+        await api.abortJob(ag, pj.jobId).catch(() => {});
+      }
       pendingNewJobRef.current = null;
       pendingOptimisticRef.current = null;
       setIsSessionRunning(false);
+      setLiveText('');
+      setLiveReasoning('');
+      setMessages([]);
+      const sent =
+        lastSentRef.current && lastSentRef.current.agent === ag && !lastSentRef.current.sid
+          ? lastSentRef.current.payload
+          : null;
+      const restoreText = sent?.text || '';
+      const restoreAtts: PendingAttachment[] = [];
+      if (sent?.image) {
+        restoreAtts.push({
+          name: sent.image_name || sent.image.split(/[\\/]/).pop() || 'image',
+          path: sent.image,
+          is_image: true,
+          size: 0,
+        });
+      }
+      if (sent?.file) {
+        restoreAtts.push({
+          name: sent.file_name || sent.file.split(/[\\/]/).pop() || 'file',
+          path: sent.file,
+          is_image: false,
+          size: 0,
+        });
+      }
+      if (restoreText.trim() || restoreAtts.length > 0) {
+        pushToast('已停止当前任务', {
+          actionLabel: '撤回原文到输入框',
+          onAction: () => {
+            triggerRestoreDraft(restoreText, restoreAtts, 'append');
+            pushToast('已撤回原输入内容');
+          },
+          durationMs: 9000,
+        });
+      } else {
+        pushToast('已停止当前任务');
+      }
     }
   };
 
@@ -1456,6 +1791,7 @@ export function App() {
         pushToast('已撤回至输入框');
       }
     } catch (err) {
+      if (err instanceof UnauthorizedError) return;
       pushToast(err instanceof Error ? err.message : '撤回失败');
     }
   };
@@ -1470,6 +1806,7 @@ export function App() {
         setSessionQueue(res.queue);
       }
     } catch (err) {
+      if (err instanceof UnauthorizedError) return;
       pushToast(err instanceof Error ? err.message : '置顶失败');
     }
   };
@@ -1486,6 +1823,7 @@ export function App() {
         pushToast('已打断当前任务并立即发送队列项');
       }
     } catch (err) {
+      if (err instanceof UnauthorizedError) return;
       pushToast(err instanceof Error ? err.message : '插队发送失败');
     }
   };
@@ -1500,6 +1838,7 @@ export function App() {
         setSessionQueue(res.queue);
       }
     } catch (err) {
+      if (err instanceof UnauthorizedError) return;
       pushToast(err instanceof Error ? err.message : '暂停队列失败');
     }
   };
@@ -1516,6 +1855,7 @@ export function App() {
         pushToast('已恢复自动发送队列');
       }
     } catch (err) {
+      if (err instanceof UnauthorizedError) return;
       pushToast(err instanceof Error ? err.message : '恢复队列失败');
     }
   };
@@ -1531,20 +1871,31 @@ export function App() {
         lastQueuePausedReasonRef.current = '';
       }
     } catch (err) {
+      if (err instanceof UnauthorizedError) return;
       pushToast(err instanceof Error ? err.message : '清空队列失败');
     }
   };
 
+  const hasPayloadContent = (p?: LastSentPayload | null) =>
+    Boolean(p && (p.text?.trim() || p.image || p.file));
+
+  const fallbackLastSent =
+    lastSentRef.current &&
+    lastSentRef.current.agent === activeAgent &&
+    lastSentRef.current.sid === (activeSessionId || '')
+      ? lastSentRef.current.payload
+      : null;
+
   const canRetryLast = Boolean(
-    !isSessionRunning &&
-      (sessionQueue.last_sent?.text?.trim() ||
-        (!activeSessionId && lastSentRef.current?.agent === activeAgent && lastSentRef.current.payload.text.trim()))
+    !isSessionRunning && (hasPayloadContent(sessionQueue.last_sent) || hasPayloadContent(fallbackLastSent))
   );
 
   const handleRetryLast = async () => {
-    const payload =
-      sessionQueue.last_sent ||
-      (lastSentRef.current?.agent === activeAgent ? lastSentRef.current.payload : null);
+    const payload = hasPayloadContent(sessionQueue.last_sent)
+      ? sessionQueue.last_sent
+      : hasPayloadContent(fallbackLastSent)
+        ? fallbackLastSent
+        : null;
     if (!payload) return;
     const atts: PendingAttachment[] = [];
     if (payload.image) {
@@ -1563,14 +1914,23 @@ export function App() {
         size: 0,
       });
     }
-    await handleSend(payload.text || '', atts);
+    try {
+      await handleSend(payload.text || '', atts);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        resetToLogin();
+        return;
+      }
+      setSessionError(err instanceof Error ? err.message : '重试发送失败');
+    }
   };
 
-  const handleOpenRewind = (msg: ChatMessage) => {
+  const handleOpenRewind = (msg: ChatMessage, intent: 'rewind' | 'regenerate' = 'rewind') => {
     if (!activeSessionId) return;
     const idx = messages.findIndex(
       (m) => m.id === msg.id || (msg.rewind_token && m.rewind_token === msg.rewind_token)
     );
+    const msgIdx = idx >= 0 ? idx : Math.max(0, messages.length - 1);
     const removedCount = idx >= 0 ? messages.length - idx : 1;
     let turnIndex = 0;
     const limit = idx >= 0 ? idx : messages.length;
@@ -1581,10 +1941,26 @@ export function App() {
     const sid = activeSessionId;
     const offset = sessionDetailRef.current?.user_turn_offset ?? 0;
     const absTurnIndex = offset + turnIndex;
+    const nativeCapable = Boolean(currentAgentMeta?.capabilities.rewind && msg.rewind_token);
+    const mode: 'native' | 'fork' = nativeCapable ? 'native' : 'fork';
     const seq = ++rewindPreviewSeqRef.current;
+    const sourceTitle = sessionDetailRef.current?.title || sid.slice(0, 12);
+    const priorTurnCount =
+      mode === 'fork'
+        ? buildForkContextPrefix(messages, msgIdx, sourceTitle).turnCount
+        : turnIndex;
     setRewindError('');
     setRewriteReset();
-    setRewindTarget({ msg, removedCount, turnIndex: absTurnIndex });
+    setRewindEditedText(msg.content || '');
+    setRewindTarget({
+      msg,
+      msgIndex: msgIdx,
+      removedCount,
+      turnIndex: absTurnIndex,
+      mode,
+      intent,
+      priorTurnCount,
+    });
 
     setRewindPreview(null);
     setRewindPreviewLoading(true);
@@ -1601,7 +1977,7 @@ export function App() {
         setRewindPreview({
           has_checkpoint: false,
           files: [],
-          reason: '无法读取工作区文件快照信息，仅支持撤回对话历史。',
+          reason: '无法读取工作区文件快照信息，仅支持回退对话。',
         });
       })
       .finally(() => {
@@ -1611,62 +1987,238 @@ export function App() {
       });
   };
 
+  const handleOpenRegenerate = () => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]?.role === 'user') {
+        handleOpenRewind(messages[i], 'regenerate');
+        return;
+      }
+    }
+    pushToast('未找到可重新生成的上一条指令');
+  };
+
   const setRewriteReset = () => {
     setRestoreFiles(false);
   };
 
-  const handleConfirmRewind = async () => {
+  const handleConfirmRewind = async (action: RewindConfirmAction) => {
     if (!rewindTarget || !activeSessionId || rewinding) return;
     const ag = activeAgent;
     const sid = activeSessionId;
+    const target = rewindTarget;
+    const edited = rewindEditedText.trim();
+    const fallbackPrompt = target.msg.content || '';
+    const finalText = edited || fallbackPrompt;
+
     setRewinding(true);
     setRewindError('');
     try {
-      const token = rewindTarget.msg.rewind_token || '';
-      const res = await api.rewindSession(
-        ag,
-        sid,
-        token,
-        {
-          fallbackText: rewindTarget.msg.content || '',
-          turnIndex: rewindTarget.turnIndex,
-          restoreFiles,
+      if (action === 'files_only') {
+        const fres = await api.restoreCheckpoint(ag, sid, target.turnIndex, false);
+        if (!fres.ok) {
+          setRewindError(fres.error || '还原文件快照失败');
+          return;
         }
-      );
-      let postRefreshFailed = false;
-      try {
-        const sessRes = await api.getSession(ag, sid);
+        setRewindTarget(null);
+        setRewindEditedText('');
+        setRewindPreview(null);
+        setRewriteReset();
         if (activeAgentRef.current === ag && activeSessionIdRef.current === sid) {
-          setSessionDetail(sessRes.session);
-          setMessages(sessRes.messages || []);
-          lastMsgSigRef.current = messageListSignature(sessRes.messages || []);
-          if (sessRes.queue) applySessionQueue(sessRes.queue);
-        }
-        await loadSessions(ag, searchQueryRef.current, filterKeyRef.current, { silent: true });
-        if (restoreFiles) {
           void refreshChanges(ag, sid);
         }
-      } catch {
-        postRefreshFailed = true;
+        pushToast(`已仅还原工作区文件（${fres.restored ?? 0} 个还原，${fres.deleted ?? 0} 个移除），对话记录保持不变`);
+        return;
       }
-      triggerRestoreDraft(res.text || rewindTarget.msg.content || '', [], 'append');
+
+      if (target.mode === 'native') {
+        const token = target.msg.rewind_token || '';
+        const res = await api.rewindSession(
+          ag,
+          sid,
+          token,
+          {
+            fallbackText: finalText,
+            turnIndex: target.turnIndex,
+            restoreFiles,
+          }
+        );
+        let postRefreshFailed = false;
+        try {
+          const sessRes = await api.getSession(ag, sid);
+          if (activeAgentRef.current === ag && activeSessionIdRef.current === sid) {
+            setSessionDetail(sessRes.session);
+            setMessages(sessRes.messages || []);
+            lastMsgSigRef.current = messageListSignature(sessRes.messages || []);
+            if (sessRes.queue) applySessionQueue(sessRes.queue);
+          }
+          if (activeAgentRef.current === ag) {
+            await loadSessions(ag, searchQueryRef.current, filterKeyRef.current, { silent: true });
+          }
+          if (restoreFiles && activeAgentRef.current === ag && activeSessionIdRef.current === sid) {
+            void refreshChanges(ag, sid);
+          }
+        } catch {
+          postRefreshFailed = true;
+        }
+        const resolvedText = edited || res.text || fallbackPrompt;
+        setRewindTarget(null);
+        setRewindEditedText('');
+        setRewindPreview(null);
+        setRewriteReset();
+        const fr = res.file_restore;
+
+        if (action === 'resend' && resolvedText.trim()) {
+          setRewinding(false);
+          try {
+            await handleSend(resolvedText, []);
+            if (restoreFiles && fr?.ok) {
+              pushToast(`已回退并还原文件（${fr.restored ?? 0} 还原/${fr.deleted ?? 0} 移除），正在重新生成`);
+            } else {
+              pushToast('已撤回并重新发送');
+            }
+          } catch (sendErr) {
+            if (sendErr instanceof UnauthorizedError) return;
+            const errMsg = sendErr instanceof Error ? sendErr.message : '重新发送失败';
+            if (activeAgentRef.current === ag && activeSessionIdRef.current === sid) {
+              setSessionError(errMsg);
+              triggerRestoreDraft(resolvedText, [], 'replace');
+            }
+            pushToast(`已撤回对话，但重新发送失败：${errMsg}`, { durationMs: 5000 });
+          }
+          return;
+        }
+
+        if (activeAgentRef.current === ag && activeSessionIdRef.current === sid) {
+          triggerRestoreDraft(resolvedText, [], 'replace');
+        }
+        if (postRefreshFailed) {
+          pushToast('已撤回，刷新会话时网络波动，请稍候自动同步');
+        } else if (restoreFiles && fr?.ok) {
+          pushToast(`已撤回对话并还原文件（${fr.restored ?? 0} 个还原，${fr.deleted ?? 0} 个移除），原文已填回输入框`);
+        } else if (restoreFiles && fr && fr.ok === false) {
+          pushToast(`已撤回对话，但文件还原失败：${fr.error || '未知错误'}`);
+        } else {
+          pushToast('已撤回该条及后续对话，原文已填回输入框');
+        }
+        return;
+      }
+
+      // Safe fork-rewind mode (preserves original session untouched)
+      let fileRestoreSummary = '';
+      if (restoreFiles && rewindPreview?.has_checkpoint && (rewindPreview.files || []).length > 0) {
+        const fres = await api.restoreCheckpoint(ag, sid, target.turnIndex, false);
+        if (!fres.ok) {
+          setRewindError(fres.error || '还原文件快照失败，已取消分支回退');
+          return;
+        }
+        fileRestoreSummary = `并还原文件（${fres.restored ?? 0} 还原/${fres.deleted ?? 0} 移除）`;
+        void refreshChanges(ag, sid);
+      }
+
+      const savedCwd = sessionDetailRef.current?.cwd || selectedWorkspace;
+      const sourceTitle = sessionDetailRef.current?.title || sid.slice(0, 12);
+      const { prefix, turnCount } = buildForkContextPrefix(messages, target.msgIndex, sourceTitle);
+
+      if (pendingNewJobRef.current) {
+        pendingNewJobRef.current.cancelled = true;
+        pendingNewJobRef.current = null;
+      }
+      pendingOptimisticRef.current = null;
+      wasRunningRef.current = false;
       setRewindTarget(null);
+      setRewindEditedText('');
       setRewindPreview(null);
       setRewriteReset();
-      const fr = res.file_restore;
-      if (postRefreshFailed) {
-        pushToast('已撤回，刷新会话时网络波动，请稍候自动同步');
-      } else if (restoreFiles && fr?.ok) {
-        pushToast(`已撤回对话并还原文件（${fr.restored ?? 0} 个还原，${fr.deleted ?? 0} 个移除），原文已填回输入框`);
-      } else if (restoreFiles && fr && fr.ok === false) {
-        pushToast(`已撤回对话，但文件还原失败：${fr.error || '未知错误'}`);
+      activeSessionIdRef.current = null;
+      setActiveSessionId(null);
+      setSessionDetail(null);
+      setMessages([]);
+      setSessionLoading(false);
+      setLiveText('');
+      setLiveReasoning('');
+      setIsSessionRunning(false);
+      setIsExternalRunning(false);
+      setSessionError('');
+      setSessionQueue(EMPTY_QUEUE);
+      lastMsgSigRef.current = '';
+      if (savedCwd) setSelectedWorkspace(savedCwd);
+
+      if (action === 'resend' && finalText.trim()) {
+        setRewinding(false);
+        pushToast(
+          fileRestoreSummary
+            ? `已开启分支会话${fileRestoreSummary}，正在重新发送`
+            : '已保留原会话并开启干净分支重新发送'
+        );
+        void handleSend(finalText, [], { forceNew: true, cwd: savedCwd, prefix }).catch((sendErr) => {
+          if (sendErr instanceof UnauthorizedError) return;
+          const errMsg = sendErr instanceof Error ? sendErr.message : '分支发送失败';
+          if (activeAgentRef.current === ag && activeSessionIdRef.current === null) {
+            setSessionError(errMsg);
+            if (prefix) {
+              setForkContext({
+                agent: ag,
+                sourceSessionId: sid,
+                sourceTitle,
+                turnCount,
+                prefix,
+              });
+            }
+            triggerRestoreDraft(finalText, [], 'replace');
+          }
+          pushToast(`分支发送失败：${errMsg}`, { durationMs: 5000 });
+        });
       } else {
-        pushToast('已撤回该条及后续对话，原文已填回输入框');
+        setForkContext(
+          prefix
+            ? {
+                agent: ag,
+                sourceSessionId: sid,
+                sourceTitle,
+                turnCount,
+                prefix,
+              }
+            : null
+        );
+        triggerRestoreDraft(finalText, [], 'replace');
+        pushToast(
+          fileRestoreSummary
+            ? `已切换分支草稿${fileRestoreSummary}；原会话已完整保留`
+            : '已切换至干净分支草稿，修改后直接发送即可（原会话完整保留）'
+        );
       }
     } catch (err) {
-      setRewindError(err instanceof Error ? err.message : '撤回失败');
+      if (err instanceof UnauthorizedError) return;
+      setRewindError(err instanceof Error ? err.message : '回退失败');
     } finally {
       setRewinding(false);
+    }
+  };
+
+  const handleManualReconnect = () => {
+    globalSseRef.current?.reconnect();
+    sessionSseRef.current?.reconnect();
+    const ag = activeAgentRef.current;
+    void loadSessions(ag, searchQueryRef.current, filterKeyRef.current, { silent: true });
+    pushToast('正在重新连接实时流...');
+  };
+
+  const handleToggleAlerts = async () => {
+    if (alertsEnabled) {
+      writeAlertsEnabled(false);
+      setAlertsEnabled(false);
+      pushToast('已关闭任务完成与报错提醒');
+      return;
+    }
+    writeAlertsEnabled(true);
+    setAlertsEnabled(true);
+    const perm = await requestBrowserNotificationPermission();
+    if (perm === 'granted') {
+      pushToast('已开启提醒（支持提示音、震动及后台系统通知）');
+    } else if (perm === 'denied') {
+      pushToast('已开启页面提示音提醒（浏览器通知权限被拦截，后台弹窗未启用）');
+    } else {
+      pushToast('已开启任务完成与报错提示音提醒');
     }
   };
 
@@ -1709,6 +2261,22 @@ export function App() {
     return activeSessionId ? '加载会话中...' : '新建任务';
   })();
 
+  const effectiveConnState: SseConnectionState =
+    globalConnState === 'offline' || sessionConnState === 'offline'
+      ? 'offline'
+      : globalConnState === 'reconnecting' || sessionConnState === 'reconnecting'
+        ? 'reconnecting'
+        : 'connected';
+
+  const canAgentRewindOrFork = Boolean(
+    currentAgentMeta?.capabilities.rewind || currentAgentMeta?.capabilities.fork_rewind !== false
+  );
+  const canRegenerate = Boolean(
+    activeSessionId &&
+    canAgentRewindOrFork &&
+    messages.some((m) => m.role === 'user')
+  );
+
   return (
     <div className={`app-shell${sidebarCollapsed ? ' sidebar-collapsed' : ''}`}>
       <Sidebar
@@ -1729,7 +2297,7 @@ export function App() {
         onCollapseDesktop={() => setSidebarCollapsed(true)}
         onRefreshAgents={() => void refreshAgents()}
         onSwitchAgent={handleSwitchAgent}
-        onSelectSession={(sid) => setActiveSessionId(sid)}
+        onSelectSession={handleSelectSession}
         onNewChat={handleNewChat}
         onSearchChange={setSearchQuery}
         onFilterChange={setFilterKey}
@@ -1738,8 +2306,14 @@ export function App() {
           const ag = activeAgent;
           try {
             await api.pinSession(ag, sid, pinned);
-            await loadSessions(ag, searchQueryRef.current, filterKeyRef.current);
+            if (activeAgentRef.current === ag) {
+              await loadSessions(ag, searchQueryRef.current, filterKeyRef.current);
+            }
           } catch (err) {
+            if (err instanceof UnauthorizedError) {
+              resetToLogin();
+              return;
+            }
             pushToast(err instanceof Error ? err.message : '置顶操作失败');
           }
         }}
@@ -1748,8 +2322,14 @@ export function App() {
           try {
             await api.archiveSession(ag, sid, archived);
             if (activeAgentRef.current === ag && activeSessionIdRef.current === sid) handleNewChat();
-            await loadSessions(ag, searchQueryRef.current, filterKeyRef.current);
+            if (activeAgentRef.current === ag) {
+              await loadSessions(ag, searchQueryRef.current, filterKeyRef.current);
+            }
           } catch (err) {
+            if (err instanceof UnauthorizedError) {
+              resetToLogin();
+              return;
+            }
             pushToast(err instanceof Error ? err.message : '归档操作失败');
           }
         }}
@@ -1757,37 +2337,7 @@ export function App() {
         onOpenCmdPalette={() => setCmdOpen(true)}
         onLogout={async () => {
           await api.logout().catch(() => {});
-          pendingOptimisticRef.current = null;
-          pendingNewJobRef.current = null;
-          setBooted(false);
-          try {
-            const url = new URL(location.href);
-            url.searchParams.delete('session');
-            window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
-          } catch {
-            // ignore
-          }
-          setActiveSessionId(null);
-          setSessionDetail(null);
-          setMessages([]);
-          setSessions([]);
-          setSessionLoading(false);
-          setLiveText('');
-          setLiveReasoning('');
-          setIsSessionRunning(false);
-          setIsExternalRunning(false);
-          lastMsgSigRef.current = '';
-          setChanges(null);
-          setPreviewTarget(null);
-          setDrawerOpen(false);
-          setCmdOpen(false);
-          setRenameTarget(null);
-          setRewindTarget(null);
-          setRewindError('');
-          setSessionQueue(EMPTY_QUEUE);
-          lastQueuePausedReasonRef.current = '';
-          setAuthMethod('');
-          setAuthState('login');
+          resetToLogin({ clearUrlSession: true });
         }}
       />
 
@@ -1799,6 +2349,10 @@ export function App() {
           changedCount={changes?.summary.files || 0}
           drawerOpen={drawerOpen}
           sidebarCollapsed={sidebarCollapsed}
+          connectionState={effectiveConnState}
+          alertsEnabled={alertsEnabled}
+          onReconnect={handleManualReconnect}
+          onToggleAlerts={() => void handleToggleAlerts()}
           onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
           onExpandDesktopSidebar={() => {
             setSidebarCollapsed(false);
@@ -1827,8 +2381,12 @@ export function App() {
             triggerRestoreDraft(txt, [], 'append');
             pushToast('已填回输入框');
           }}
-          onRewindMessage={handleOpenRewind}
-          canRewind={Boolean(currentAgentMeta?.capabilities.rewind)}
+          onRewindMessage={(msg) => handleOpenRewind(msg, 'rewind')}
+          canRewind={canAgentRewindOrFork}
+          onRegenerate={handleOpenRegenerate}
+          canRegenerate={canRegenerate}
+          runStartedAt={runStartedAt}
+          activeToolStatus={activeToolStatus}
           onCopied={() => pushToast('已复制到剪贴板')}
         />
 
@@ -1848,39 +2406,80 @@ export function App() {
           selectedWorkspace={selectedWorkspace}
           queue={sessionQueue}
           restoreDraft={restoreDraft}
+          forkContext={forkContext}
+          onClearForkContext={() => setForkContext(null)}
           onModelChange={async (m) => {
+            const prev = selectedModel;
+            const ag = activeAgent;
+            const sid = activeSessionId;
             setSelectedModel(m);
-            if (activeSessionId) {
+            if (sid) {
               try {
                 setSessionError('');
-                await api.switchModel(activeAgent, activeSessionId, m);
-                pushToast('已切换模型');
+                await api.switchModel(ag, sid, m);
+                if (activeAgentRef.current === ag && activeSessionIdRef.current === sid) {
+                  lastAppliedMetaRef.current = { ...lastAppliedMetaRef.current, sid, model: m };
+                  pushToast('已切换模型');
+                }
               } catch (err) {
-                setSessionError(err instanceof Error ? err.message : '切换模型失败');
+                if (err instanceof UnauthorizedError) {
+                  resetToLogin();
+                  return;
+                }
+                if (activeAgentRef.current === ag && activeSessionIdRef.current === sid) {
+                  setSelectedModel(prev);
+                  setSessionError(err instanceof Error ? err.message : '切换模型失败');
+                }
               }
             }
           }}
           onEffortChange={async (ef) => {
+            const prev = selectedEffort;
+            const ag = activeAgent;
+            const sid = activeSessionId;
             setSelectedEffort(ef);
-            if (activeSessionId) {
+            if (sid) {
               try {
                 setSessionError('');
-                await api.switchEffort(activeAgent, activeSessionId, { effort: ef });
-                pushToast('推理强度已更新');
+                await api.switchEffort(ag, sid, { effort: ef });
+                if (activeAgentRef.current === ag && activeSessionIdRef.current === sid) {
+                  lastAppliedMetaRef.current = { ...lastAppliedMetaRef.current, sid, effort: ef };
+                  pushToast('推理强度已更新');
+                }
               } catch (err) {
-                setSessionError(err instanceof Error ? err.message : '切换推理强度失败');
+                if (err instanceof UnauthorizedError) {
+                  resetToLogin();
+                  return;
+                }
+                if (activeAgentRef.current === ag && activeSessionIdRef.current === sid) {
+                  setSelectedEffort(prev);
+                  setSessionError(err instanceof Error ? err.message : '切换推理强度失败');
+                }
               }
             }
           }}
           onPermissionChange={async (pm) => {
+            const prev = selectedPermission;
+            const ag = activeAgent;
+            const sid = activeSessionId;
             setSelectedPermission(pm);
-            if (activeSessionId) {
+            if (sid) {
               try {
                 setSessionError('');
-                await api.switchEffort(activeAgent, activeSessionId, { permission_mode: pm });
-                pushToast('权限模式已更新');
+                await api.switchEffort(ag, sid, { permission_mode: pm });
+                if (activeAgentRef.current === ag && activeSessionIdRef.current === sid) {
+                  lastAppliedMetaRef.current = { ...lastAppliedMetaRef.current, sid, perm: pm };
+                  pushToast('权限模式已更新');
+                }
               } catch (err) {
-                setSessionError(err instanceof Error ? err.message : '切换权限模式失败');
+                if (err instanceof UnauthorizedError) {
+                  resetToLogin();
+                  return;
+                }
+                if (activeAgentRef.current === ag && activeSessionIdRef.current === sid) {
+                  setSelectedPermission(prev);
+                  setSessionError(err instanceof Error ? err.message : '切换权限模式失败');
+                }
               }
             }
           }}
@@ -1916,10 +2515,16 @@ export function App() {
         changes={changes}
         changesLoading={changesLoading}
         previewTarget={previewTarget}
+        isRunning={isSessionRunning || isExternalRunning}
         onTabChange={setDrawerTab}
         onClose={() => setDrawerOpen(false)}
         onRefreshChanges={() => void refreshChanges(activeAgent, activeSessionId)}
         onSelectPreview={(t) => setPreviewTarget(t)}
+        onCheckpointRestored={(fres) => {
+          if (fres.ok) {
+            pushToast(`已还原工作区文件（${fres.restored ?? 0} 个还原，${fres.deleted ?? 0} 个移除），对话已保留`);
+          }
+        }}
       />
 
       <CommandPalette
@@ -1929,7 +2534,7 @@ export function App() {
         sessions={sessions}
         onClose={() => setCmdOpen(false)}
         onNewChat={handleNewChat}
-        onSelectSession={(sid) => setActiveSessionId(sid)}
+        onSelectSession={handleSelectSession}
         onSwitchAgent={handleSwitchAgent}
         onSetTheme={setColorScheme}
         onToggleDrawer={toggleWorkspaceDrawer}
@@ -1941,17 +2546,33 @@ export function App() {
         onClose={() => setRenameTarget(null)}
         onSubmit={async (newTitle) => {
           if (!renameTarget) return;
-          await api.renameSession(activeAgent, renameTarget.sid, newTitle);
-          if (renameTarget.sid === activeSessionId) {
+          const ag = activeAgent;
+          const targetSid = renameTarget.sid;
+          try {
+            await api.renameSession(ag, targetSid, newTitle);
+          } catch (err) {
+            if (err instanceof UnauthorizedError) {
+              resetToLogin();
+              return;
+            }
+            throw err;
+          }
+          if (activeAgentRef.current === ag && activeSessionIdRef.current === targetSid) {
             setSessionDetail((d) => (d ? { ...d, title: newTitle } : d));
           }
-          await loadSessions(activeAgent, searchQuery, filterKey);
+          if (activeAgentRef.current === ag) {
+            await loadSessions(ag, searchQueryRef.current, filterKeyRef.current);
+          }
         }}
       />
 
       <RewindDialog
         open={Boolean(rewindTarget)}
-        targetContent={rewindTarget?.msg.content || ''}
+        mode={rewindTarget?.mode || 'fork'}
+        intent={rewindTarget?.intent || 'rewind'}
+        priorTurnCount={rewindTarget?.priorTurnCount || 0}
+        editedContent={rewindEditedText}
+        onEditedContentChange={setRewindEditedText}
         removedCount={rewindTarget?.removedCount || 1}
         preview={rewindPreview}
         previewLoading={rewindPreviewLoading}
@@ -1962,12 +2583,13 @@ export function App() {
         onClose={() => {
           if (!rewinding) {
             setRewindTarget(null);
+            setRewindEditedText('');
             setRewindPreview(null);
             setRewindError('');
             setRewriteReset();
           }
         }}
-        onConfirm={() => void handleConfirmRewind()}
+        onConfirm={(act) => void handleConfirmRewind(act)}
       />
 
       {toasts.length > 0 ? (

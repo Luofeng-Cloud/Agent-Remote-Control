@@ -6,6 +6,7 @@ import hashlib
 import os
 import secrets
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -103,15 +104,43 @@ def _cwd_lock(cwd_norm: str | Path) -> threading.RLock:
         return lk
 
 
+_WIN_LINK_REPARSE_TAGS = tuple(
+    t for t in (
+        getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None),
+        getattr(stat, "IO_REPARSE_TAG_SYMLINK", None),
+    )
+    if t is not None
+)
+
+
+def _is_link_or_junction(p: Path) -> bool:
+    """Return True for symlinks and Windows NTFS mount-point/junction reparse points.
+
+    Uses `st_reparse_tag` instead of raw `FILE_ATTRIBUTE_REPARSE_POINT` (0x0400) so
+    OneDrive Files On-Demand cloud placeholders are NOT misclassified as junctions.
+    """
+    try:
+        if p.is_symlink():
+            return True
+        if os.name == "nt":
+            is_junc = getattr(os.path, "isjunction", None)
+            if callable(is_junc) and is_junc(p):
+                return True
+            st = os.lstat(p)
+            tag = getattr(st, "st_reparse_tag", 0)
+            if tag and tag in _WIN_LINK_REPARSE_TAGS:
+                return True
+    except OSError:
+        return True
+    return False
+
+
 def _has_symlink_parent(cwd_p: Path, rel: str) -> bool:
     cur = cwd_p
     parts = [p for p in Path(rel).parts if p not in ("", ".")]
     for seg in parts[:-1]:
         cur = cur / seg
-        try:
-            if cur.is_symlink():
-                return True
-        except OSError:
+        if _is_link_or_junction(cur):
             return True
     return False
 
@@ -155,7 +184,11 @@ def _scan_eligible_files(cwd: Path) -> tuple[list[str] | None, str]:
     scanned = 0
     cwd_str = str(cwd)
     for root, dirs, files in os.walk(cwd_str):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        root_p = Path(root)
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in SKIP_DIRS and not _is_link_or_junction(root_p / d)
+        )
         for fname in sorted(files):
             scanned += 1
             if scanned > MAX_SCAN_FILES:
@@ -165,9 +198,9 @@ def _scan_eligible_files(cwd: Path) -> tuple[list[str] | None, str]:
             ext = os.path.splitext(fname)[1].lower()
             if ext in SKIP_EXTS:
                 continue
-            full = Path(root) / fname
+            full = root_p / fname
             try:
-                if full.is_symlink() or not full.is_file():
+                if _is_link_or_junction(full) or not full.is_file():
                     continue
                 if full.stat().st_size > MAX_FILE_BYTES:
                     continue
@@ -374,6 +407,8 @@ class CheckpointManager:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._observed_job_sids: dict[str, str] = {}
+        self._staged_keys: set[str] | None = None
 
     def _load_index(self) -> dict[str, Any]:
         data = read_json_safe(INDEX_FILE, {})
@@ -400,7 +435,15 @@ class CheckpointManager:
 
     def capture_snapshot(self, cwd: str) -> dict[str, Any]:
         cwd_str = (cwd or "").strip()
-        target = Path(cwd_str).expanduser() if cwd_str else Path.cwd()
+        if not cwd_str:
+            return {
+                "cwd": "",
+                "tree_sha": None,
+                "repo": None,
+                "reason": "未指定工作目录，已跳过文件快照",
+                "captured_at": time.time(),
+            }
+        target = Path(cwd_str).expanduser()
         with _cwd_lock(target):
             tree_sha, shadow, reason = _capture_tree(target)
         try:
@@ -418,9 +461,15 @@ class CheckpointManager:
     def stage_job(self, agent: str, job_id: str, snap: dict[str, Any], prompt_preview: str = "") -> None:
         if not job_id or not isinstance(snap, dict):
             return
+        jkey = f"{agent}:{job_id}"
+        with self._lock:
+            observed_sid = self._observed_job_sids.pop(jkey, None)
+        if observed_sid:
+            self.bind_turn(agent, observed_sid, 0, snap, prompt_preview)
+            return
         with self._lock:
             data = self._load_index()
-            data["staged_jobs"][f"{agent}:{job_id}"] = {
+            data["staged_jobs"][jkey] = {
                 "agent": agent,
                 "job_id": job_id,
                 "snap": dict(snap),
@@ -435,14 +484,25 @@ class CheckpointManager:
                 )
                 for old_k in keys[100:]:
                     data["staged_jobs"].pop(old_k, None)
+            self._staged_keys = set(data["staged_jobs"].keys())
             self._save_index(data)
 
     def bind_job_session(self, agent: str, job_id: str, sid: str) -> None:
-        if not job_id or not sid:
+        if not job_id or not sid or sid.startswith("pending_"):
             return
+        jkey = f"{agent}:{job_id}"
         with self._lock:
+            if self._staged_keys is None:
+                data_init = self._load_index()
+                self._staged_keys = set(data_init["staged_jobs"].keys())
+            if jkey not in self._staged_keys:
+                self._observed_job_sids[jkey] = sid
+                while len(self._observed_job_sids) > 128:
+                    self._observed_job_sids.pop(next(iter(self._observed_job_sids)))
+                return
             data = self._load_index()
-            staged = data["staged_jobs"].pop(f"{agent}:{job_id}", None)
+            staged = data["staged_jobs"].pop(jkey, None)
+            self._staged_keys = set(data["staged_jobs"].keys())
             if not staged:
                 return
             self._save_index(data)
@@ -559,6 +619,27 @@ class CheckpointManager:
             "reason": "" if files else "自该条发送以来工作区文件无改动",
         }, {**rec, "_current_tree": cur_tree}
 
+    def list_checkpoints(self, agent: str, sid: str) -> list[dict[str, Any]]:
+        """List saved turn checkpoints for a session, newest first, without leaking internal repo paths."""
+        key = self._session_key(agent, sid)
+        with self._lock:
+            data = self._load_index()
+            records = list(data["sessions"].get(key) or [])
+        items = [
+            {
+                "turn_index": int(r.get("turn_index", 0)),
+                "cwd": str(r.get("cwd") or ""),
+                "has_tree": bool(r.get("tree_sha") and r.get("repo")),
+                "captured_at": float(r.get("captured_at") or 0.0),
+                "prompt": str(r.get("prompt") or ""),
+                "reason": str(r.get("reason") or ""),
+            }
+            for r in records
+            if isinstance(r, dict)
+        ]
+        items.sort(key=lambda item: item["turn_index"], reverse=True)
+        return items
+
     def preview_restore(self, agent: str, sid: str, turn_index: int) -> dict[str, Any]:
         cwd_str = ""
         rec = self._find_record(agent, sid, turn_index)
@@ -571,7 +652,14 @@ class CheckpointManager:
             preview, _ = self._preview_internal(agent, sid, turn_index)
             return preview
 
-    def restore_checkpoint(self, agent: str, sid: str, turn_index: int) -> dict[str, Any]:
+    def restore_checkpoint(
+        self,
+        agent: str,
+        sid: str,
+        turn_index: int,
+        *,
+        prune_after: bool = True,
+    ) -> dict[str, Any]:
         rec = self._find_record(agent, sid, turn_index)
         if not rec:
             return {"ok": False, "restored": 0, "deleted": 0, "error": "未找到该轮文件快照"}
@@ -590,7 +678,8 @@ class CheckpointManager:
                 }
             files: list[dict[str, Any]] = list(preview.get("files") or [])
             if not files:
-                self.prune_from_turn(agent, sid, turn_index)
+                if prune_after:
+                    self.prune_from_turn(agent, sid, turn_index)
                 return {"ok": True, "restored": 0, "deleted": 0, "safety_tree": ctx.get("_current_tree")}
 
             shadow = Path(str(rec["repo"]))
@@ -617,13 +706,31 @@ class CheckpointManager:
             to_checkout = [f["path"] for f in files if f.get("action") in ("modify", "restore")]
             to_delete = [f["path"] for f in files if f.get("action") == "delete"]
 
+            cwd_resolved = cwd_p.resolve()
             for rel in to_checkout:
                 if _has_symlink_parent(cwd_p, rel):
                     return {
                         "ok": False,
                         "restored": 0,
                         "deleted": 0,
-                        "error": f"路径包含符号链接，已拒绝还原：{rel}",
+                        "error": f"路径包含符号链接或目录联接，已拒绝还原：{rel}",
+                    }
+                raw_target = cwd_p / rel
+                if raw_target.exists() and _is_link_or_junction(raw_target):
+                    return {
+                        "ok": False,
+                        "restored": 0,
+                        "deleted": 0,
+                        "error": f"目标路径为符号链接或目录联接，已拒绝还原：{rel}",
+                    }
+                try:
+                    raw_target.parent.resolve().relative_to(cwd_resolved)
+                except (OSError, ValueError):
+                    return {
+                        "ok": False,
+                        "restored": 0,
+                        "deleted": 0,
+                        "error": f"目标路径越界，已拒绝还原：{rel}",
                     }
 
             if to_checkout:
@@ -674,7 +781,6 @@ class CheckpointManager:
                         pass
 
             deleted_count = 0
-            cwd_resolved = cwd_p.resolve()
             for rel in to_delete:
                 if _has_symlink_parent(cwd_p, rel):
                     continue
@@ -704,7 +810,8 @@ class CheckpointManager:
                 except (OSError, ValueError):
                     pass
 
-            self.prune_from_turn(agent, sid, turn_index)
+            if prune_after:
+                self.prune_from_turn(agent, sid, turn_index)
             return {
                 "ok": True,
                 "restored": len(to_checkout),

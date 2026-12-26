@@ -10,7 +10,7 @@ export type AgentId =
   | 'opencode'
   | 'workbuddy';
 export type ColorSchemeMode = 'system' | 'light' | 'dark';
-export type DrawerTab = 'changes' | 'files' | 'preview';
+export type DrawerTab = 'changes' | 'files' | 'checkpoints' | 'preview';
 
 export interface BrandMeta {
   id: AgentId;
@@ -37,6 +37,8 @@ export interface AgentCapabilities {
   archive: boolean;
   pin: boolean;
   rewind?: boolean;
+  file_checkpoint?: boolean;
+  fork_rewind?: boolean;
   upload_file: boolean;
   upload_image: boolean;
   permission_modes?: string[];
@@ -239,4 +241,31 @@ export interface RewindPreview {
   cwd?: string;
   files: RewindFileChange[];
   reason?: string;
+}
+
+export type SseConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'offline';
+
+export interface CheckpointRecord {
+  turn_index: number;
+  cwd: string;
+  has_tree: boolean;
+  captured_at: number;
+  prompt: string;
+  reason?: string;
+}
+
+export interface CheckpointRestoreResult {
+  ok: boolean;
+  restored?: number;
+  deleted?: number;
+  safety_tree?: string;
+  error?: string;
+}
+
+export interface ForkContextPayload {
+  agent: AgentId;
+  sourceSessionId: string;
+  sourceTitle: string;
+  turnCount: number;
+  prefix: string;
 }

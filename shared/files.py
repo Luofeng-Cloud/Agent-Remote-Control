@@ -16,7 +16,9 @@ from typing import Any
 from .paths import (
     MEDIA_EXT,
     OFFICE_MIMES,
+    TEXT_FILENAMES,
     TEXT_MIME_EXT,
+    is_allowed_media_file,
     is_sensitive_path,
     normalize_local_path,
     user_common_dirs,
@@ -24,6 +26,27 @@ from .paths import (
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 UPLOADS_TTL = 7 * 24 * 3600
+
+_SAFE_INLINE_EXT = {
+    # Raster images only (explicitly excluding .svg / .svgz)
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".avif",
+    # Audio
+    ".mp3", ".wav", ".ogg", ".flac", ".aac", ".m4a", ".opus",
+    # Video
+    ".mp4", ".webm", ".mov", ".m4v", ".avi", ".mkv",
+    # PDF
+    ".pdf",
+}
+_ACTIVE_INLINE_MIMES = {
+    "text/html",
+    "image/svg+xml",
+    "application/xhtml+xml",
+    "application/xml",
+    "text/xml",
+    "application/xslt+xml",
+}
+_BLOCKED_UPLOAD_EXT = {".exe", ".bat", ".cmd", ".ps1", ".vbs", ".msi", ".dll"}
+_SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,12}$")
 
 _ALLOWED_FILES_LOCK = threading.Lock()
 _MAX_ALLOWED_FILES = 5000
@@ -90,6 +113,8 @@ def _guess_mime(fp: Path) -> str:
         return OFFICE_MIMES[ext]
     if ext in TEXT_MIME_EXT:
         return TEXT_MIME_EXT[ext]
+    if fp.name.lower() in TEXT_FILENAMES:
+        return "text/plain; charset=utf-8"
     guessed, _ = mimetypes.guess_type(str(fp))
     return guessed or "application/octet-stream"
 
@@ -146,7 +171,7 @@ def serve_file(
             in_uploads = True
         except ValueError:
             pass
-        if not in_uploads and fp.suffix.lower() not in MEDIA_EXT:
+        if not in_uploads and not is_allowed_media_file(fp):
             return handler._json(403, {"error": "该文件类型不允许预览"})
         file_size = fp.stat().st_size
     except Exception as exc:
@@ -160,8 +185,10 @@ def serve_file(
         handler.end_headers()
         return
 
-    is_active_content = fp.suffix.lower() in {".html", ".htm", ".svg"}
-    disp_type = "attachment" if (download == "1" or is_active_content) else "inline"
+    ext = fp.suffix.lower()
+    mime_base = mime.split(";", 1)[0].strip().lower()
+    is_safe_inline = (ext in _SAFE_INLINE_EXT) and (mime_base not in _ACTIVE_INLINE_MIMES)
+    disp_type = "inline" if (download != "1" and is_safe_inline) else "attachment"
     encoded_name = urllib.parse.quote(fp.name)
     disp = f"{disp_type}; filename*=UTF-8''{encoded_name}"
 
@@ -180,8 +207,8 @@ def serve_file(
     handler.send_header("Content-Type", mime)
     handler.send_header("Content-Disposition", disp)
     handler.send_header("X-Content-Type-Options", "nosniff")
-    if is_active_content:
-        handler.send_header("Content-Security-Policy", "sandbox")
+    if not is_safe_inline:
+        handler.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
     handler.send_header("Cache-Control", "private, max-age=300")
     handler.end_headers()
 
@@ -258,7 +285,7 @@ def list_directory_tree(
                     })
                 elif item.is_file():
                     ext = item.suffix.lower()
-                    if ext not in MEDIA_EXT:
+                    if not is_allowed_media_file(item):
                         continue
                     files.append({
                         "name": item.name,
@@ -399,8 +426,11 @@ def save_upload(uploads_dir: Path, filename: str, data_str: str) -> tuple[int, d
     orig = (filename or "upload.bin").strip() or "upload.bin"
     if not data_str:
         return 400, {"error": "未提供文件数据"}
-    ext = Path(orig).suffix.lower() or ".bin"
-    if ext in (".exe", ".bat", ".cmd", ".ps1", ".vbs", ".msi", ".dll"):
+    raw_ext = Path(orig).suffix.strip().lower()
+    if raw_ext in _BLOCKED_UPLOAD_EXT:
+        return 403, {"error": "不允许上传可执行文件"}
+    ext = raw_ext if _SAFE_EXT_RE.fullmatch(raw_ext) else ".bin"
+    if ext in _BLOCKED_UPLOAD_EXT:
         return 403, {"error": "不允许上传可执行文件"}
     is_image = ext in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
     payload = data_str.split(",", 1)[1] if "," in data_str else data_str
@@ -411,9 +441,14 @@ def save_upload(uploads_dir: Path, filename: str, data_str: str) -> tuple[int, d
     if len(raw) > MAX_UPLOAD_BYTES:
         return 413, {"error": "文件大小超过 25MB 限制"}
     uploads_dir.mkdir(parents=True, exist_ok=True)
+    uploads_root = uploads_dir.resolve()
     stem = re.sub(r"[^\w\u4e00-\u9fa5.-]", "_", Path(orig).stem)[:40] or "file"
     save_name = f"{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(4)}_{stem}{ext}"
-    save_path = (uploads_dir / save_name).resolve()
+    save_path = (uploads_root / save_name).resolve()
+    try:
+        save_path.relative_to(uploads_root)
+    except ValueError:
+        return 400, {"error": "非法上传路径"}
     save_path.write_bytes(raw)
     return 200, {
         "ok": True,

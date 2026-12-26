@@ -53,21 +53,23 @@ ARC 将 10 套本地 Agent 整合进**单个 Python 标准库 HTTP/SSE 网关（
 
 | 适配器 | 数据与历史会话来源 | 实时执行与交互 | 能力支持 |
 | :--- | :--- | :--- | :--- |
-| **Antigravity (`adapters/antigravity.py`)** | 读取 `~/.gemini/antigravity/conversation_summaries.db` + `transcript.jsonl` / `transcript_full.jsonl`（长回复防截断） | 调用官方 `agy` CLI | 自动检测登录态、官方多模型/推理强度、重命名/置顶/归档、文件/图片上传 |
+| **Antigravity (`adapters/antigravity.py`)** | 读取 `~/.gemini/antigravity/conversation_summaries.db` + `transcript.jsonl` / `transcript_full.jsonl`（长回复防截断） | 优先常驻复用 `agy acp --stdio`（支持 `ARC2_AGY_FORCE_CLI=1` 回退单次 `agy` CLI） | 自动检测登录态、官方多模型（含模型内置推理档位）、重命名/置顶/归档、文件/图片上传 |
 | **Claude Code (`adapters/claude.py`)** | 扫描 `~/.claude/projects/**/*.jsonl` | 调用 `claude -p --output-format stream-json` | 自动检测登录态、同步 `settings.json` 模型、权限/推理切换、文件/图片上传、对话原地撤回/可选文件还原 |
 | **Codex (`adapters/codex.py`)** | 读取 `~/.codex/state_5.sqlite` + Rollout `.jsonl` | 调用 `codex exec --json -` 增量解析 | 自动检测登录态、同步 `models_cache.json`/`config.toml` 模型与推理档位、文件/图片上传、对话原地撤回/可选文件还原 |
-| **DeepSeek Harness (`adapters/deepseek.py`)** | 读取 `~/.dsh` v4 JSONL（zstd 压缩） | 调用 `dsh` CLI 无头模式 | 自动检测登录态、同步 `cordis.patch.yml` 与历史保存模型、工作区管理、重命名/置顶/归档 |
-| **Hermes (`adapters/hermes.py`)** | 只读读取 Hermes `state.db` | 调用 `hermes chat -q --resume` 异步作业流 | 多模型/推理强度、会话重命名、桌面偏好同步、文件工作区、对话原地撤回/可选文件还原 |
+| **DeepSeek Harness (`adapters/deepseek.py`)** | 读取 `~/.dsh` v4 JSONL（zstd 压缩） | 调用 `dsh` CLI 无头模式 | 自动检测登录态、同步 `cordis.patch.yml` 与历史保存模型、工作区管理、重命名/置顶/归档、对话原地撤回（非压缩 JSONL）/可选文件还原 |
+| **Hermes (`adapters/hermes.py`)** | 只读读取 Hermes `state.db` | 调用 `hermes chat -q --resume` 异步作业流 | 多模型/推理强度、会话重命名、桌面偏好同步、文件/图片上传与会话内文件预览、对话原地撤回/可选文件还原 |
 | **Kimi Code (`adapters/kimi.py`)** | 扫描 `~/.kimi-code/sessions/` 与 `~/.kimi/sessions/`（`state.json` + `wire.jsonl` / `context.jsonl`） | 调用 `kimi -p --output-format stream-json` | 自动检测登录态、同步 `config.toml`/缓存模型、权限切换、重命名/置顶/归档、对话原地撤回/可选文件还原 |
 | **MiniMax Code (`adapters/minimax.py`)** | 读取 `~/.minimax/v2/sqlite/runtime-state.sqlite` | 调用 `mcode` CLI | 自动检测登录态、本地配置多模型/推理切换、重命名/置顶/归档、文件上传 |
 | **Xiaomi MiMo (`adapters/mimo.py`)** | MiMo Desktop 本地 API（`/v2/models` 动态拉取）+ `mimocode.jsonc` / `mimocode.db` 回退 | 实时代理桌面端会话流（支持离线回退） | 跨平台桌面数据目录、工作区管理、动态多模型/推理切换 |
-| **OpenCode (`adapters/opencode.py`)** | 读取 OpenCode SQLite 数据库 | 调用 `opencode` CLI | 自动检测可用模型并同步 `opencode.json`/`opencode.jsonc` 与 `opencode models`、工作区管理、重命名/置顶/归档、文件上传 |
+| **OpenCode (`adapters/opencode.py`)** | 读取 OpenCode SQLite 数据库 | 优先接入 OpenCode HTTP v2 共享服务（自动按需拉起，支持回退 `opencode` CLI） | 自动检测可用模型并同步 `opencode.json`/`opencode.jsonc` 与 `opencode models`、工作区管理、重命名/置顶/归档、文件上传 |
 | **WorkBuddy (`adapters/workbuddy.py`)** | 读取 `~/.workbuddy/workbuddy.db` + 会话 JSONL | 调用 `codebuddy` / WorkBuddy 无头 CLI | 自动检测登录态、多模型/推理切换、重命名/置顶/归档、文件上传、对话原地撤回/可选文件还原 |
 
 > [!NOTE]
-> **动态模型发现与 Antigravity 模型边界**：全部 10 个适配器均会动态探测本地已配置或新增的模型；若当前会话使用不在可选目录中的自定义模型，输入框下拉会以「当前会话模型」分组准确回显。需要注意：**Antigravity** 远程端直接调用官方 `agy` CLI，仅支持官方模型；若桌面端通过第三方补丁接入了自定义模型，历史消息仍会完整同步并显示在「当前会话模型」中，但无法经官方 `agy` CLI 直接发送。
+> **动态模型发现与 Antigravity 模型边界**：全部 10 个适配器均会动态探测本地已配置或新增的模型；若当前会话使用不在可选目录中的自定义模型，输入框下拉会以「当前会话模型」分组准确回显。需要注意：**Antigravity** 远程端通过官方 `agy acp --stdio`（及 `agy` CLI 回退）执行，仅支持官方模型（推理强度档位已内置于模型 ID）；若桌面端通过第三方补丁接入了自定义模型，历史消息仍会完整同步并显示在「当前会话模型」中，但无法经官方 `agy` 通道直接发送。
 >
-> **对话原地撤回（`capabilities.rewind`）边界**：**Claude Code / Hermes / Codex / Kimi Code / WorkBuddy** 5 个本地可截断适配器支持真·原地撤回及可选工作区文件还原；**Antigravity / OpenCode / MiMo / MiniMax / DeepSeek** 5 个显式声明 `rewind: false`（不强行截断外部存储），前端仅提供非破坏性的消息复制与原文填回输入框编辑。
+> **对话回退、文件快照与重新生成边界**：
+> - **原生原地撤回（`capabilities.rewind: true`）**：**Claude Code / Hermes / Codex / Kimi Code / WorkBuddy / DeepSeek Harness（非压缩 JSONL）** 6 个本地可截断适配器支持真·原地历史截断与原文编辑重发；
+> - **10/10 全覆盖安全分支回退与零污染文件快照（`capabilities.fork_rewind` & `file_checkpoint`）**：**Antigravity / OpenCode / MiMo / MiniMax** 4 个外部存储适配器及 DeepSeek `.zstd` 压缩归档自动切换为「安全分支回退」（完整保留原会话数据库，携带前文上下文开启干净新分支）；全部 10 个适配器均支持 AI 回复一键「重新生成」，以及独立裸仓零污染工作区文件快照（工作区「快照」页签支持差异预览、仅还原文件而不破坏对话）。
 
 ### 核心特性
 
@@ -76,17 +78,17 @@ ARC 将 10 套本地 Agent 整合进**单个 Python 标准库 HTTP/SSE 网关（
   - **Single 模式**：通过 `--mode single --agent <antigravity|claude|codex|deepseek|hermes|kimi|minimax|mimo|opencode|workbuddy> --port <端口>` 启动单 Agent 独立实例，使用独立 PID/日志与动态专属 PWA Manifest 与图标。
 - **双向免刷新实时同步与工作区抽屉**：
   - 全部 10 个适配器提供 `<3ms` 只读指纹检测（覆盖 SQLite `.db/.db-wal/.db-shm` 与 JSONL 变更）：在本地 IDE/CLI 聊天时，远程网页 1–2 秒内自动增量刷新会话与消息，无需手动刷新；Antigravity 检测到本地端运行时会显示「本地端运行中...」且不锁死远程输入框；
-  - 线程安全 `EventBus` 驱动全局运行态与会话内逐字流式输出；前端监听 `visibilitychange`、`pageshow`、`focus` 与 `online`，切回前台自动静默校准（带去重防抖与滚动位置保护），连接断开时自动重置退避立即重连；
-  - 右侧工作区抽屉集成 Git 改动汇总与 Unified Diff 着色、工作区文件树与检索、代码/Markdown/文档全格式预览（含 `file:///` 与 `#L` 行号锚点一键预览、GB18030/GBK 中文文件回退、浅/深色模式统一暗底代码预览高亮）及 `Ctrl/Cmd+K` 全键盘导航。
+  - 线程安全 `EventBus` 驱动全局运行态与会话内逐字流式输出；前端监听 `visibilitychange`、`pageshow`、`focus` 与 `online`，切回前台自动静默校准（带去重防抖与滚动位置保护），顶部状态栏提供 SSE 断线/离线提示与一键重连、任务完成/报错提醒开关（Web Audio 提示音 + 震动 + 后台系统通知 + 标签页 `✓`/`✕` 标识）、实时耗时计时器与当前调用工具名展示；
+  - 右侧工作区抽屉集成 Git 改动汇总与 Unified Diff 着色、工作区文件树与检索、文件检查点（快照差异预览与仅还原文件）、代码/Markdown/文档全格式预览（含 `file:///` 与 `#L` 行号锚点一键预览、GB18030/GBK 中文文件回退、浅/深色模式统一暗底代码预览高亮）及 `Ctrl/Cmd+K` 全键盘导航。
 - **全平台原生级响应式适配（Windows / macOS / Linux / iOS / iPadOS / Android）**：
   - **宿主机（被控端）**：支持 Windows 无窗口后台拉起及 POSIX `start_new_session` 进程组脱离，自动探测 Windows / macOS App / Homebrew / Linux 下的 Tailscale 与各 Agent 路径；
   - **移动端与平板（控制端）**：960px 以下自动切换抽屉布局并集成 `visualViewport` 软键盘高度跟踪；iOS 主屏 PWA 自动注入 `apple-touch-icon` 与顶/底 `env(safe-area-inset-*)` 刘海/灵动岛安全区；纯触屏平板（`@media (hover: none) and (pointer: coarse)`）常显操作按钮且支持 `Enter` 换行、`Cmd/Ctrl+Enter` 快捷发送，同时对桌面端及触控笔记本零干扰。
 - **Antigravity 同款对话控制与可选文件回滚**：
   - 网关级待发消息队列（`shared/queue.py`）：运行中直接打字自动切换「加入待发队列」（单会话 FIFO 上限 20 条，支持暂停/继续、清空、置顶/插队即时发送、撤回编辑、移出；上一轮出错或手动停止自动暂停）；
   - 停止后弹出轻提示，一键「撤回原文到输入框」；支持按会话隔离的 `localStorage` 草稿持久化、图片附件缩略图、错误条一键重试与标题栏运行/后台完成状态前缀（`●` / `✓`）；
-  - 历史用户消息支持复制与「填回输入框编辑」；对 5 个可本地截断的 Agent 提供真·原地对话撤回（`shared/rewind.py`）及可选的零污染影子 Git 文件快照还原（`shared/checkpoints.py`，独立裸仓 `data/checkpoints/`，不污染原目录与 `.git`，弹窗内「还原文件更改」默认不勾选）。
-- **双重安全鉴权与零默认弱密码**：
-  - 首次部署或未配置密码时，自动生成 16 位强随机密码与 32 字节 HMAC 密钥写入本地 `.env`；
+  - 历史用户消息支持复制与「填回输入框编辑」，AI 回复支持一键「重新生成」；对 6 个可本地截断的 Agent（含 DeepSeek 非压缩 JSONL）提供真·原地对话撤回（`shared/rewind.py`），对 4 个外部存储适配器及压缩归档提供「保留原会话 + 携带前文上下文开启干净分支」安全回退；全部 10 个适配器均配套零污染影子 Git 文件快照还原（`shared/checkpoints.py`，独立裸仓 `data/checkpoints/`，不污染原目录与 `.git`，支持弹窗内可选还原或工作区「快照」页签单独还原）。
+- **双重安全鉴权与本地配置隔离**：
+  - 首次部署或未配置时，自动生成 32 字节随机 HMAC 签名密钥（`ARC2_WEB_SECRET`）写入本地 `.env`；Web 登录默认账号密码为 `admin` / `123456`（支持通过 `--password`、`ARC2_WEB_PASSWORD` 或 `scrypt` 哈希 `ARC2_WEB_PASSWORD_HASH` 自定义）；
   - 可选配置 `ARC2_TRUST_TAILSCALE_USER`（由 `ctl.py onboard --trust-tailscale-self` 一步开启）信任指定 Tailscale 账号经 Tailscale Serve HTTPS 免密直登，同时所有写操作附带严格 POST `Origin`/`Sec-Fetch-Site` 跨站 CSRF 校验。
 
 ---
@@ -122,7 +124,7 @@ flowchart TD
 | **工作区抽屉与快捷面板** | 10 个 Agent 共用 | `components/WorkspaceDrawer.tsx`、`CommandPalette.tsx`、`Sidebar.tsx`、`shared/files.py`、`shared/git_diff.py`：Git Diff 着色与一键预览、文件树检索与预览缓存、Markdown 代码高亮与复制、`Ctrl/Cmd+K` 命令面板与快捷键鉴权守卫、侧栏底部菜单自动上翻 |
 | **撤回与文件快照公共底座** | 共享底座 + 能力开关 | `shared/rewind.py`、`shared/checkpoints.py`、`components/RewindDialog.tsx`：原子截断备份（`data/rewind_backups/`）、独立裸仓影子 Git 快照（`data/checkpoints/`，零污染原目录与 `.git`，默认不勾选还原文件） |
 | **原生适配器边界** | 各 `adapters/<id>.py` 独立 | 各自的历史会话存储读取、CLI 无头调用参数、模型/推理强度与权限目录、登录/就绪状态检测，以及专属图标 `web/static/icons/<id>.png` |
-| **对话原地撤回能力** | 5 开 / 5 关 | `capabilities.rewind`：Claude Code / Hermes / Codex / Kimi Code / WorkBuddy 5 个支持原地历史截断与可选文件还原；Antigravity / OpenCode / MiMo / MiniMax / DeepSeek 5 个显式声明 `rewind: false`（仅保留非破坏性复制与填回编辑） |
+| **对话原地撤回能力** | 6 原生 / 4 分支（10/10 全覆盖） | `capabilities.rewind`：Claude Code / Hermes / Codex / Kimi Code / WorkBuddy / DeepSeek（非压缩 JSONL）6 个支持原生原地截断；Antigravity / OpenCode / MiMo / MiniMax 4 个（及 DeepSeek 压缩归档）自动走安全分支回退（保留原会话并携带上下文开启新分支）；全部 10 个默认支持 `file_checkpoint` 与 `fork_rewind` |
 
 ---
 
@@ -139,6 +141,7 @@ agent-remote-control/
 ├── .env.example              # 环境变量配置模板
 ├── adapters/                 # 10 个 Agent 适配器（antigravity / claude / codex / deepseek / hermes / kimi / minimax / mimo / opencode / workbuddy）
 ├── shared/                   # 鉴权（auth.py）、SSE（events.py）、Diff（git_diff.py）、文件服务（files.py）、路径安全（paths.py）、进程工具（proc.py）、待发队列（queue.py）、影子快照（checkpoints.py）、撤回备份（rewind.py）
+├── tests/                    # 纯标准库 unittest 核心回归测试套件（鉴权/CSRF、路径安全、队列/事件、影子快照、适配器）
 ├── frontend/                 # React 19 + Vite + TypeScript 前端源码
 ├── web/static/               # 唯一共享静态资源（10 个 Agent 图标、vendor/、PWA 图标与 sw.js）
 └── web/dist/                 # 前端生产构建产物（index.html 与 assets/，由 gateway.py 托管）
@@ -157,7 +160,7 @@ agent-remote-control/
 ### 2. 配置初始化与命令行运行
 
 > [!TIP]
-> 运行 `ctl.py onboard` 会自动生成本地 `.env`（含随机高强度密码与 HMAC 密钥），无需手动填写密钥；如需精细定制，可先复制 `.env.example` 为 `.env`。
+> 运行 `ctl.py onboard` 会自动生成本地 `.env`（默认账号密码 `admin` / `123456`，可追加 `--password "<密码>"` 自定义，并自动生成 32 字节随机 HMAC 密钥），无需手动填写密钥；如需精细定制，可先复制 `.env.example` 为 `.env`。
 
 <details>
 <summary>展开查看常用环境变量说明（.env.example）</summary>
@@ -181,7 +184,7 @@ agent-remote-control/
 # 1. 环境体检（只读 JSON / 终端摘要）
 python -X utf8 ctl.py doctor --json
 
-# 2. 一键部署全部或指定 Agent（自动生成强密码、启动网关并绑定 Tailscale）
+# 2. 一键部署全部或指定 Agent（初始化 .env、启动网关并绑定 Tailscale；可加 --password "<密码>" 自定义密码）
 python -X utf8 ctl.py onboard --agents auto --json
 python -X utf8 ctl.py onboard --agents claude,codex --trust-tailscale-self --json
 # 仅本机访问（不配置 Tailscale）：
@@ -212,7 +215,7 @@ npm install
 npm run build
 ```
 
-Windows 用户可直接双击 [`启动总控.bat`](./启动总控.bat) 使用中文交互式菜单完成启动、自检、部署与密码查看。
+Windows 用户可直接双击 [`启动总控.bat`](./启动总控.bat) 使用中文交互式菜单完成启动、自检、部署与凭据状态查看。
 
 ---
 

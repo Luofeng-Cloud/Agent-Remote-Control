@@ -346,6 +346,23 @@ def _opencode_messages_to_ui(raw_messages: list[dict[str, Any]], active_job: boo
     return ui_msgs, detected_model
 
 
+def _mimo_msgs_sig(msgs: list[dict[str, Any]]) -> str:
+    if not msgs:
+        return "0"
+    last = msgs[-1] if isinstance(msgs[-1], dict) else {}
+    info = last.get("info") if isinstance(last.get("info"), dict) else {}
+    parts = last.get("parts") if isinstance(last.get("parts"), list) else []
+    text_len = 0
+    for p in parts:
+        if isinstance(p, dict):
+            text_len += len(str(p.get("text") or ""))
+            st = p.get("state")
+            if isinstance(st, dict):
+                text_len += len(str(st.get("output") or "")) + len(str(st.get("error") or ""))
+    t_obj = info.get("time") if isinstance(info.get("time"), dict) else {}
+    return f"{len(msgs)}:{info.get('id') or ''}:{len(parts)}:{text_len}:{bool(t_obj.get('completed'))}"
+
+
 class MimoAdapter(BaseAdapter):
     id = "mimo"
     label = "Xiaomi MiMo"
@@ -354,9 +371,16 @@ class MimoAdapter(BaseAdapter):
     accent = "#e86314"
     icon_path = "icons/mimo.png"
 
+    def default_cwd(self) -> str:
+        return _default_cwd()
+
     def active_session_ids(self) -> set[str]:
         with _JOBS_LOCK:
-            return set(_SESSION_JOB.keys())
+            sids = set(_SESSION_JOB.keys())
+            for qkey, q in _SESSION_QUEUE.items():
+                if q and not qkey.startswith("new-"):
+                    sids.add(qkey)
+            return sids
 
     def capabilities(self) -> dict[str, Any]:
         return {
@@ -592,6 +616,7 @@ class MimoAdapter(BaseAdapter):
                 "model": meta.get("model") or det_model or "xiaomi/mimo-v2.6-pro",
                 "effort": meta.get("effort") or "high",
                 "message_count": len(ui_msgs),
+                "user_turn_offset": 0,
                 "active_job_id": active_jid,
                 "status": "running" if active_jid else "idle",
             },
@@ -793,7 +818,7 @@ class MimoAdapter(BaseAdapter):
                                 _JOBS[job_id]["status"] = "done"
                             return
                 now_msgs = self._raw_messages(target_sid, run_cwd)
-                snap_sig = f"{len(now_msgs)}:{len((now_msgs[-1].get('parts') or []) if now_msgs else [])}"
+                snap_sig = _mimo_msgs_sig(now_msgs)
                 if snap_sig != last_snap_sig:
                     last_snap_sig = snap_sig
                     EVENT_BUS.publish(f"session:mimo:{target_sid}", "session_updated", {"session_id": target_sid})
@@ -861,10 +886,12 @@ class MimoAdapter(BaseAdapter):
                 EVENT_BUS.publish(f"session:mimo:{final_key}", "error" if final_st == "error" else "done", {
                     "status": final_st, "error": final_err, "session_id": final_key,
                 })
-                EVENT_BUS.publish("global", "session_status", {
-                    "agent": "mimo", "session_id": final_key, "job_id": job_id,
-                    "status": "error" if final_st == "error" else "idle",
-                })
+                same_sid_next = any(nj.get("session_id") == final_key for nj in to_start)
+                if not same_sid_next:
+                    EVENT_BUS.publish("global", "session_status", {
+                        "agent": "mimo", "session_id": final_key, "job_id": job_id,
+                        "status": "error" if final_st == "error" else "idle",
+                    })
             for nj in to_start:
                 p = nj["params"]
                 threading.Thread(
@@ -957,6 +984,8 @@ class MimoAdapter(BaseAdapter):
         cmd_id = ""
         sid = ""
         found = False
+        was_queued = False
+        still_active_for_sid = False
         with _JOBS_LOCK:
             job = _JOBS.get(jid)
             if job:
@@ -965,6 +994,7 @@ class MimoAdapter(BaseAdapter):
                 cmd_id = str(job.get("client_command_id") or "")
                 sid = str(job.get("session_id") or "")
                 if job.get("status") == "queued":
+                    was_queued = True
                     job["status"] = "done"
                     job["ended_at"] = time.time()
                 qkey = sid or f"new-{jid}"
@@ -973,7 +1003,19 @@ class MimoAdapter(BaseAdapter):
                     q[:] = [x for x in q if x != jid]
                     if not q:
                         _SESSION_QUEUE.pop(qkey, None)
+                if sid:
+                    still_active_for_sid = (sid in _SESSION_JOB) or bool(_SESSION_QUEUE.get(sid))
         code = 0
+        if was_queued:
+            if sid:
+                EVENT_BUS.publish(f"session:mimo:{sid}", "done", {
+                    "status": "aborted", "error": None, "session_id": sid,
+                })
+                if not still_active_for_sid:
+                    EVENT_BUS.publish("global", "session_status", {
+                        "agent": "mimo", "session_id": sid, "job_id": jid, "status": "idle",
+                    })
+            return 200, {"ok": True, "aborted": True, "desktop_code": 0}
         if cmd_id:
             _desktop_request(
                 "POST",

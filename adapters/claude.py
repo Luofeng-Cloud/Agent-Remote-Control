@@ -15,13 +15,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .base import BaseAdapter, stat_sig
+from .base import BaseAdapter, is_live_already_persisted, stat_sig
 from shared.events import EVENT_BUS
 from shared.files import register_allowed_files
 from shared.paths import build_file_entry, extract_files_from_value, extract_paths_from_text
 from shared.proc import (
     atomic_write_json,
     close_proc_pipes,
+    drain_stream_bounded,
+    feed_stdin_async,
     kill_proc_tree,
     parse_env_file,
     parse_extra_roots,
@@ -29,6 +31,8 @@ from shared.proc import (
     prune_dict_fifo,
     prune_jobs_dict,
     read_json_safe,
+    resolve_cli_cmd,
+    validate_model_id,
 )
 from shared.rewind import atomic_write_lines, backup_file
 
@@ -77,10 +81,10 @@ def _claude_cmd() -> list[str]:
         p = Path(env_bin)
         if p.suffix.lower() in (".js", ".cjs", ".mjs"):
             return [shutil.which("node") or "node", str(p)]
-        return [str(p)]
+        return resolve_cli_cmd(str(p))
     w = shutil.which("claude") or shutil.which("claude.cmd")
     if w:
-        return [w]
+        return resolve_cli_cmd(w)
     appdata = os.environ.get("APPDATA", "")
     local_app = os.environ.get("LOCALAPPDATA", "")
     cands = [
@@ -91,9 +95,9 @@ def _claude_cmd() -> list[str]:
     ]
     if appdata:
         cands.extend([
-            Path(appdata) / "npm" / "claude.cmd",
             Path(appdata) / "npm" / "node_modules" / "@anthropic-ai" / "claude-code" / "cli.js",
             Path(appdata) / "npm" / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe",
+            Path(appdata) / "npm" / "claude.cmd",
         ])
     if local_app:
         cands.append(Path(local_app) / "Programs" / "claude" / "claude.exe")
@@ -101,7 +105,7 @@ def _claude_cmd() -> list[str]:
         if c.is_file():
             if c.suffix.lower() in (".js", ".cjs", ".mjs"):
                 return [shutil.which("node") or "node", str(c)]
-            return [str(c)]
+            return resolve_cli_cmd(str(c))
     return ["claude"]
 
 
@@ -256,10 +260,15 @@ def _parse_session_jsonl(path: Path) -> tuple[dict[str, Any], list[dict[str, Any
         content_raw = message.get("content")
         texts, thinks, tcs, t_outs = [], [], [], []
         found_paths: list[str] = []
+        tool_paths: list[str] = []
 
         def _add_p(p: str) -> None:
             if p and p not in found_paths:
                 found_paths.append(p)
+
+        def _add_tool_p(p: str) -> None:
+            if p and p not in tool_paths:
+                tool_paths.append(p)
 
         if isinstance(content_raw, str):
             txt = _clean_user_prompt(content_raw) if role == "user" else content_raw
@@ -300,7 +309,16 @@ def _parse_session_jsonl(path: Path) -> tuple[dict[str, Any], list[dict[str, Any
                     if rstr:
                         t_outs.append({"content": rstr, "is_error": bool(blk.get("is_error"))})
                         for p in extract_paths_from_text(rstr):
-                            _add_p(p)
+                            _add_tool_p(p)
+
+        if tool_paths:
+            tool_allowed: list[str] = []
+            for p in tool_paths:
+                entry = build_file_entry(p)
+                if entry:
+                    tool_allowed.append(entry["path"])
+            if tool_allowed:
+                register_allowed_files(tool_allowed)
 
         files: list[dict[str, Any]] = []
         seen_fp: set[str] = set()
@@ -350,6 +368,9 @@ class ClaudeAdapter(BaseAdapter):
     badge = "Anthropic · CLI"
     accent = "#c96442"
     icon_path = "icons/claude.png"
+
+    def default_cwd(self) -> str:
+        return _default_cwd()
 
     def active_session_ids(self) -> set[str]:
         with _JOBS_LOCK:
@@ -469,9 +490,11 @@ class ClaudeAdapter(BaseAdapter):
     def get_session(self, sid: str) -> tuple[int, dict[str, Any]]:
         ov = self._load_meta().get(sid) or {}
         fp = self._find_session_file(sid)
+        with _JOBS_LOCK:
+            active_jid = _SESSION_JOB.get(sid)
         if fp:
             m_info, msgs = _parse_session_jsonl(fp)
-        elif ov:
+        elif ov or active_jid:
             m_info, msgs = {"id": sid, "cwd": ov.get("cwd") or _default_cwd(), "model": ov.get("model") or "sonnet", "title": ov.get("title") or sid[:12]}, []
         else:
             return 404, {"error": "会话不存在"}
@@ -482,19 +505,7 @@ class ClaudeAdapter(BaseAdapter):
         if live and (live.get("content") or live.get("reasoning")):
             live_content = str(live.get("content") or "").strip()
             live_reason = str(live.get("reasoning") or "").strip()
-            already_persisted = False
-            for m in reversed(out_msgs):
-                if m.get("role") == "user":
-                    break
-                if m.get("role") == "assistant":
-                    mc = str(m.get("content") or "").strip()
-                    mr = str(m.get("reasoning") or "").strip()
-                    if (not live_content or live_content in mc or mc in live_content) and (
-                        not live_reason or live_reason in mr or mr in live_reason
-                    ):
-                        already_persisted = True
-                    break
-            if not already_persisted:
+            if not is_live_already_persisted(out_msgs, live_content, live_reason):
                 out_msgs.append({
                     "id": len(out_msgs) + 1,
                     "role": "assistant",
@@ -604,14 +615,27 @@ class ClaudeAdapter(BaseAdapter):
                   cwd: str | None = None, image: str = "", file_path: str = "",
                   model: str | None = None, effort: str | None = None, perm_mode: str = "") -> None:
         meta = self._load_meta().get(session_id) or {}
-        run_cwd = cwd or meta.get("cwd") or _default_cwd()
+        sess_info: dict[str, Any] = {}
+        if not is_new and (not meta.get("cwd") or not meta.get("model")):
+            fp_sess = self._find_session_file(session_id)
+            if fp_sess is not None:
+                sess_info, _ = _parse_session_jsonl(fp_sess)
+        run_cwd = cwd or meta.get("cwd") or sess_info.get("cwd") or _default_cwd()
         if not os.path.isdir(run_cwd):
             run_cwd = _default_cwd()
-        run_model = (model or meta.get("model") or _cfg("CLAUDE_DEFAULT_MODEL", "sonnet")).strip()
+        settings_model = str(_read_claude_settings().get("model") or "").strip()
+        run_model = (
+            model
+            or meta.get("model")
+            or sess_info.get("model")
+            or _cfg("CLAUDE_DEFAULT_MODEL", "")
+            or settings_model
+            or "sonnet"
+        ).strip()
         run_effort = (effort or meta.get("effort") or _cfg("CLAUDE_DEFAULT_EFFORT", "high")).strip()
         run_perm = (perm_mode or meta.get("permission_mode") or _cfg("CLAUDE_PERMISSION_MODE", "bypassPermissions")).strip()
 
-        target_sid = str(uuid.uuid4()) if is_new else session_id
+        target_sid = session_id if (not is_new or (session_id and not session_id.startswith("pending_"))) else str(uuid.uuid4())
         with _JOBS_LOCK:
             _JOBS[job_id]["session_id"] = target_sid
             _SESSION_JOB[target_sid] = job_id
@@ -678,19 +702,8 @@ class ClaudeAdapter(BaseAdapter):
             timer.daemon = True
             timer.start()
 
-            if proc.stdin:
-                proc.stdin.write(prompt.encode("utf-8"))
-                proc.stdin.flush()
-                proc.stdin.close()
-
-            err_lines: list[str] = []
-
-            def _drain() -> None:
-                if proc.stderr:
-                    for rl in iter(proc.stderr.readline, b""):
-                        err_lines.append(rl.decode("utf-8", "replace").strip())
-
-            threading.Thread(target=_drain, daemon=True).start()
+            err_lines, err_thread = drain_stream_bounded(proc.stderr)
+            feed_stdin_async(proc, prompt.encode("utf-8"))
             if proc.stdout:
                 for raw_l in iter(proc.stdout.readline, b""):
                     with _JOBS_LOCK:
@@ -733,6 +746,7 @@ class ClaudeAdapter(BaseAdapter):
             if aborted_now and proc.poll() is None:
                 kill_proc_tree(proc.pid)
             rc = proc.wait()
+            err_thread.join(timeout=1.0)
             final_status = "done"
             final_error = None
             with _JOBS_LOCK:
@@ -742,7 +756,7 @@ class ClaudeAdapter(BaseAdapter):
                     final_status = "aborted"
                 elif rc != 0:
                     _JOBS[job_id]["status"] = "error"
-                    final_error = "\n".join(err_lines[-10:]) or f"Claude 退出码 {rc}"
+                    final_error = "\n".join(list(err_lines)[-10:]) or f"Claude 退出码 {rc}"
                     _JOBS[job_id]["error"] = final_error
                     final_status = "error"
                 else:
@@ -777,20 +791,21 @@ class ClaudeAdapter(BaseAdapter):
             })
 
     def _enqueue(self, sid: str, text: str, is_new: bool = False, **kw: Any) -> tuple[int, dict[str, Any]]:
+        real_sid = sid if (sid and not sid.startswith("pending_")) else None
         with _JOBS_LOCK:
             prune_jobs_dict(_JOBS)
             if not is_new and sid in _SESSION_JOB:
                 return 409, {"error": "当前会话仍有任务正在运行，请稍候或先点击停止"}
             jid = secrets.token_hex(8)
             _JOBS[jid] = {
-                "id": jid, "session_id": None if is_new else sid,
+                "id": jid, "session_id": real_sid,
                 "status": "running", "error": None, "started_at": time.time(),
                 "ended_at": None, "pid": None, "aborted": False,
             }
-            if not is_new:
-                _SESSION_JOB[sid] = jid
+            if real_sid:
+                _SESSION_JOB[real_sid] = jid
         threading.Thread(target=self._run_turn, args=(sid, text, jid), kwargs={"is_new": is_new, **kw}, daemon=True).start()
-        return 200, {"job_id": jid}
+        return 200, {"job_id": jid, "session_id": real_sid}
 
     def new_conversation(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         text = str(body.get("text") or "").strip()
@@ -798,11 +813,16 @@ class ClaudeAdapter(BaseAdapter):
         file_path = str(body.get("file") or "").strip()
         if not text and not image and not file_path:
             return 400, {"error": "消息不能为空"}
+        try:
+            model_arg = validate_model_id(str(body.get("model") or "")) or None
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+        new_sid = str(uuid.uuid4())
         return self._enqueue(
-            f"pending_{secrets.token_hex(6)}", text, is_new=True,
+            new_sid, text, is_new=True,
             cwd=str(body.get("cwd") or "").strip() or None,
             image=image, file_path=file_path,
-            model=str(body.get("model") or "").strip() or None,
+            model=model_arg,
             effort=str(body.get("effort") or "").strip() or None,
             perm_mode=str(body.get("permission_mode") or "").strip(),
         )
@@ -859,7 +879,10 @@ class ClaudeAdapter(BaseAdapter):
         return 200, {"ok": True, "pinned": pinned}
 
     def switch_model(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        model = str(body.get("model") or "").strip()
+        try:
+            model = validate_model_id(str(body.get("model") or ""))
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         if not model:
             return 400, {"error": "模型不能为空"}
         self._update_meta(sid, model=model)

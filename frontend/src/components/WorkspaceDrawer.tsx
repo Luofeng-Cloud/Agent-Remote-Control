@@ -8,20 +8,25 @@ import {
   File as FileIcon,
   Folder,
   GitBranch,
+  History,
   RefreshCw,
+  RotateCcw,
   Search,
   X,
 } from 'lucide-react';
 import DOMPurify from 'dompurify';
 import type {
   AgentId,
+  CheckpointRecord,
+  CheckpointRestoreResult,
   DrawerTab,
   FileTreeEntry,
   PreviewTarget,
+  RewindPreview,
   WorkspaceChanges,
 } from '../types';
-import { api, buildFileUrl } from '../lib/api';
-import { enhanceCodeBlocks, formatBytes, loadHljs, parseDiffLines, renderMarkdownHtml } from '../lib/markdown';
+import { api, apiUrl, buildFileUrl, fetchAuthorized, notifyUnauthorized, UnauthorizedError } from '../lib/api';
+import { enhanceCodeBlocks, formatBytes, formatRelativeTime, loadHljs, parseDiffLines, renderMarkdownHtml } from '../lib/markdown';
 
 interface WorkspaceDrawerProps {
   open: boolean;
@@ -32,33 +37,286 @@ interface WorkspaceDrawerProps {
   changes: WorkspaceChanges | null;
   changesLoading: boolean;
   previewTarget: PreviewTarget | null;
+  isRunning?: boolean;
   onTabChange: (t: DrawerTab) => void;
   onClose: () => void;
   onRefreshChanges: () => void;
   onSelectPreview: (target: PreviewTarget) => void;
+  onCheckpointRestored?: (res: CheckpointRestoreResult) => void;
 }
 
-const loadedVendors = new Set<string>();
+const loadedScripts = new Map<string, Promise<void>>();
+const loadedStyles = new Set<string>();
+const fetchedScriptTexts = new Map<string, Promise<string>>();
+
 function loadScriptOnce(src: string): Promise<void> {
-  if (loadedVendors.has(src)) return Promise.resolve();
-  return new Promise((resolve, reject) => {
+  const existing = loadedScripts.get(src);
+  if (existing) return existing;
+  const p = new Promise<void>((resolve, reject) => {
     const sc = document.createElement('script');
     sc.src = src;
-    sc.onload = () => {
-      loadedVendors.add(src);
-      resolve();
+    sc.onload = () => resolve();
+    sc.onerror = () => {
+      sc.remove();
+      loadedScripts.delete(src);
+      reject(new Error(`加载脚本失败: ${src}`));
     };
-    sc.onerror = () => reject(new Error(`加载脚本失败: ${src}`));
     document.head.appendChild(sc);
   });
+  loadedScripts.set(src, p);
+  return p;
+}
+
+function fetchScriptTextOnce(src: string): Promise<string> {
+  const existing = fetchedScriptTexts.get(src);
+  if (existing) return existing;
+  const p = fetch(src, { credentials: 'same-origin' })
+    .then((res) => {
+      if (!res.ok) throw new Error(`加载脚本失败 (${res.status}): ${src}`);
+      return res.text();
+    })
+    .catch((err) => {
+      fetchedScriptTexts.delete(src);
+      throw err;
+    });
+  fetchedScriptTexts.set(src, p);
+  return p;
+}
+
+function makeRandomToken(): string {
+  try {
+    const arr = new Uint8Array(16);
+    crypto.getRandomValues(arr);
+    return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return `${Date.now().toString(16)}_${Math.random().toString(16).slice(2)}`;
+  }
+}
+
+function escapeInlineScript(src: string): string {
+  return src.replace(/<\/script/gi, '<\\/script');
+}
+
+function buildDocxSandboxHtml(nonce: string, token: string, jszipSrc: string, docxSrc: string): string {
+  const safeJszip = escapeInlineScript(jszipSrc);
+  const safeDocx = escapeInlineScript(docxSrc);
+  const tokenJson = JSON.stringify(token);
+  return [
+    '<!doctype html><html><head><meta charset="utf-8">',
+    `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; connect-src 'none'; base-uri 'none';">`,
+    '<style>',
+    'html,body{margin:0;padding:0;background:#ffffff;color:#111111;font-family:system-ui,-apple-system,sans-serif;}',
+    '#docx-host{width:100%;box-sizing:border-box;overflow-x:auto;}',
+    '.docx-wrapper{background:#e8e6e0!important;padding:12px!important;min-height:100%;box-sizing:border-box;}',
+    '.docx-wrapper>section.docx{box-shadow:0 1px 6px rgba(0,0,0,0.16)!important;margin-bottom:12px!important;}',
+    '</style></head><body><div id="docx-host"></div>',
+    `<script nonce="${nonce}">${safeJszip}</script>`,
+    `<script nonce="${nonce}">${safeDocx}</script>`,
+    `<script nonce="${nonce}">`,
+    '(function(){',
+    `var TOKEN=${tokenJson};`,
+    'var host=document.getElementById("docx-host");',
+    'var rendered=false;',
+    'function reportHeight(){',
+    '  var h=Math.max(document.documentElement.scrollHeight||0,document.body.scrollHeight||0,host?host.scrollHeight:0);',
+    '  window.parent.postMessage({type:"docx-height",token:TOKEN,height:h},"*");',
+    '}',
+    'function hardenDom(root){',
+    '  if(!root)return;',
+    '  var bad=root.querySelectorAll("script,iframe,object,embed,base,meta,link");',
+    '  for(var i=0;i<bad.length;i++){bad[i].remove();}',
+    '  var all=root.querySelectorAll("*");',
+    '  for(var j=0;j<all.length;j++){',
+    '    var el=all[j];',
+    '    var attrs=el.attributes;',
+    '    for(var k=attrs.length-1;k>=0;k--){',
+    '      var an=attrs[k].name.toLowerCase();',
+    '      if(an.indexOf("on")===0){el.removeAttribute(attrs[k].name);}',
+    '    }',
+    '    if(el.tagName==="A"){',
+    '      var href=(el.getAttribute("href")||"").trim();',
+    '      if(!/^(?:https?:|mailto:|#)/i.test(href)){',
+    '        el.removeAttribute("href");',
+    '      }else{',
+    '        el.setAttribute("rel","noopener noreferrer");',
+    '        if(href.charAt(0)!=="#"){el.setAttribute("target","_blank");}',
+    '      }',
+    '    }',
+    '  }',
+    '}',
+    'window.addEventListener("message",function(ev){',
+    '  var d=ev.data;',
+    '  if(!d||d.type!=="docx-render"||d.token!==TOKEN||rendered)return;',
+    '  rendered=true;',
+    '  try{',
+    '    var blob=new Blob([d.buffer],{type:"application/vnd.openxmlformats-officedocument.wordprocessingml.document"});',
+    '    window.docx.renderAsync(blob,host,host,{useBase64URL:true}).then(function(){',
+    '      hardenDom(host);',
+    '      var h=Math.max(document.documentElement.scrollHeight||0,document.body.scrollHeight||0,host?host.scrollHeight:0);',
+    '      window.parent.postMessage({type:"docx-ready",token:TOKEN,height:h},"*");',
+    '      if(typeof ResizeObserver!=="undefined"&&host){',
+    '        var ro=new ResizeObserver(function(){reportHeight();});',
+    '        ro.observe(host);',
+    '      }',
+    '      setTimeout(reportHeight,180);',
+    '    },function(err){',
+    '      window.parent.postMessage({type:"docx-error",token:TOKEN,message:(err&&err.message)?String(err.message):"Word 文档解析失败"},"*");',
+    '    });',
+    '  }catch(err){',
+    '    window.parent.postMessage({type:"docx-error",token:TOKEN,message:(err&&err.message)?String(err.message):"Word 文档解析失败"},"*");',
+    '  }',
+    '});',
+    'window.parent.postMessage({type:"docx-boot",token:TOKEN},"*");',
+    '})();',
+    '</script></body></html>',
+  ].join('');
+}
+
+const XLSX_WORKER_TIMEOUT_MS = 10_000;
+const XLSX_MAX_SHEETS = 50;
+
+const XLSX_WORKER_SOURCE = `
+self.onmessage = function (ev) {
+  try {
+    importScripts(ev.data.xlsxUrl);
+    var wb = self.XLSX.read(new Uint8Array(ev.data.buffer), { type: 'array' });
+    var names = Array.isArray(wb.SheetNames) ? wb.SheetNames.slice(0, ${XLSX_MAX_SHEETS}) : [];
+    var htmlBySheet = Object.create(null);
+    for (var i = 0; i < names.length; i++) {
+      var name = names[i];
+      var sheet = wb.Sheets && wb.Sheets[name];
+      if (sheet) {
+        htmlBySheet[name] = self.XLSX.utils.sheet_to_html(sheet);
+      }
+    }
+    self.postMessage({ ok: true, sheetNames: names, htmlBySheet: htmlBySheet });
+  } catch (err) {
+    self.postMessage({
+      ok: false,
+      error: err && err.message ? String(err.message) : '表格解析失败'
+    });
+  }
+};
+`;
+
+interface ParsedXlsxResult {
+  sheetNames: string[];
+  htmlBySheet: Record<string, string>;
+}
+
+async function parseXlsxInWorkerOrFallback(
+  buf: ArrayBuffer,
+  xlsxUrl: string,
+  signal: AbortSignal
+): Promise<ParsedXlsxResult> {
+  if (signal.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  const absXlsxUrl = new URL(xlsxUrl, window.location.href).href;
+
+  if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+    let workerUrl = '';
+    let worker: Worker | null = null;
+    try {
+      workerUrl = URL.createObjectURL(
+        new Blob([XLSX_WORKER_SOURCE], { type: 'application/javascript' })
+      );
+      worker = new Worker(workerUrl);
+    } catch {
+      if (workerUrl) URL.revokeObjectURL(workerUrl);
+      worker = null;
+    }
+
+    if (worker) {
+      const w = worker;
+      const wUrl = workerUrl;
+      const workerResult = await new Promise<{ fallback?: boolean; result?: ParsedXlsxResult; error?: Error }>(
+        (resolve) => {
+          let settled = false;
+          let gotMessage = false;
+          const finish = (outcome: { fallback?: boolean; result?: ParsedXlsxResult; error?: Error }) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            signal.removeEventListener('abort', onAbort);
+            try {
+              w.terminate();
+            } catch {
+              // ignore
+            }
+            URL.revokeObjectURL(wUrl);
+            resolve(outcome);
+          };
+          const onAbort = () => finish({ error: new DOMException('Aborted', 'AbortError') });
+          const timer = window.setTimeout(() => {
+            finish({ error: new Error('表格解析超时（可能文件过大或格式异常），请点击右上角下载查看') });
+          }, XLSX_WORKER_TIMEOUT_MS);
+
+          signal.addEventListener('abort', onAbort, { once: true });
+          w.onmessage = (ev: MessageEvent<{ ok?: boolean; sheetNames?: string[]; htmlBySheet?: Record<string, string>; error?: string }>) => {
+            gotMessage = true;
+            const d = ev.data || {};
+            if (d.ok && Array.isArray(d.sheetNames) && d.htmlBySheet) {
+              finish({ result: { sheetNames: d.sheetNames, htmlBySheet: d.htmlBySheet } });
+            } else {
+              finish({ error: new Error(d.error || '表格解析失败') });
+            }
+          };
+          w.onerror = () => {
+            if (!gotMessage) {
+              // Worker startup / importScripts blocked -> fall back cleanly
+              finish({ fallback: true });
+            } else {
+              finish({ error: new Error('表格解析失败') });
+            }
+          };
+          w.postMessage({ xlsxUrl: absXlsxUrl, buffer: buf });
+        }
+      );
+
+      if (workerResult.result) return workerResult.result;
+      if (workerResult.error) throw workerResult.error;
+      // else fallback === true -> fall through to main-thread fallback
+    }
+  }
+
+  if (signal.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  await loadScriptOnce(xlsxUrl);
+  if (signal.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  const XLSX = (
+    window as unknown as {
+      XLSX: {
+        read: (d: ArrayBuffer, o: { type: string }) => { SheetNames: string[]; Sheets: Record<string, unknown> };
+        utils: { sheet_to_html: (s: unknown) => string };
+      };
+    }
+  ).XLSX;
+  const wb = XLSX.read(buf, { type: 'array' });
+  const names = (wb.SheetNames || []).slice(0, XLSX_MAX_SHEETS);
+  const htmlBySheet: Record<string, string> = Object.create(null);
+  for (const name of names) {
+    const sh = wb.Sheets?.[name];
+    if (sh) {
+      htmlBySheet[name] = XLSX.utils.sheet_to_html(sh);
+    }
+  }
+  return { sheetNames: names, htmlBySheet };
 }
 
 function loadCssOnce(href: string): void {
-  if (loadedVendors.has(href)) return;
-  loadedVendors.add(href);
+  if (loadedStyles.has(href)) return;
+  loadedStyles.add(href);
   const ln = document.createElement('link');
   ln.rel = 'stylesheet';
   ln.href = href;
+  ln.onerror = () => {
+    ln.remove();
+    loadedStyles.delete(href);
+  };
   document.head.appendChild(ln);
 }
 
@@ -67,29 +325,55 @@ const VIDEO_EXT = new Set(['.mp4', '.webm', '.mov', '.m4v']);
 const AUDIO_EXT = new Set(['.mp3', '.wav', '.ogg', '.flac', '.aac', '.m4a', '.opus']);
 const TEXT_EXT = new Set([
   '.txt', '.md', '.markdown', '.json', '.jsonl', '.yaml', '.yml', '.toml', '.xml',
-  '.html', '.htm', '.css', '.scss', '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx',
-  '.py', '.pyw', '.java', '.c', '.cpp', '.h', '.hpp', '.cs', '.go', '.rs', '.rb',
-  '.php', '.sh', '.bash', '.ps1', '.bat', '.cmd', '.sql', '.log', '.ini', '.cfg', '.csv', '.tsv', '.diff', '.patch',
+  '.html', '.htm', '.css', '.scss', '.less', '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx',
+  '.py', '.pyw', '.java', '.c', '.cpp', '.cc', '.h', '.hpp', '.cs', '.go', '.rs', '.rb',
+  '.php', '.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd', '.sql', '.r',
+  '.kt', '.kts', '.swift', '.dart', '.lua', '.vue', '.svelte', '.ipynb', '.tex',
+  '.log', '.ini', '.cfg', '.conf', '.csv', '.tsv', '.diff', '.patch',
+]);
+const TEXT_NAMES = new Set([
+  'license', 'licence', 'readme', 'makefile', 'dockerfile', 'containerfile',
+  'procfile', 'gemfile', 'rakefile', 'changelog', 'authors', 'notice',
+  '.gitignore', '.gitattributes', '.dockerignore', '.editorconfig', '.npmrc',
+  '.prettierrc', '.eslintrc',
 ]);
 const EXT_TO_LANG: Record<string, string> = {
   '.ts': 'typescript', '.tsx': 'typescript', '.js': 'javascript', '.jsx': 'javascript',
   '.mjs': 'javascript', '.cjs': 'javascript', '.py': 'python', '.pyw': 'python',
-  '.json': 'json', '.jsonl': 'json', '.yaml': 'yaml', '.yml': 'yaml', '.toml': 'ini',
-  '.ini': 'ini', '.cfg': 'ini', '.xml': 'xml', '.html': 'xml', '.htm': 'xml',
-  '.css': 'css', '.scss': 'scss', '.sh': 'bash', '.bash': 'bash', '.ps1': 'powershell',
-  '.bat': 'dos', '.cmd': 'dos', '.sql': 'sql', '.go': 'go', '.rs': 'rust',
-  '.java': 'java', '.c': 'c', '.h': 'c', '.cpp': 'cpp', '.hpp': 'cpp',
-  '.cs': 'csharp', '.rb': 'ruby', '.php': 'php', '.diff': 'diff', '.patch': 'diff',
+  '.json': 'json', '.jsonl': 'json', '.ipynb': 'json', '.yaml': 'yaml', '.yml': 'yaml', '.toml': 'ini',
+  '.ini': 'ini', '.cfg': 'ini', '.conf': 'ini', '.xml': 'xml', '.html': 'xml', '.htm': 'xml',
+  '.vue': 'xml', '.svelte': 'xml', '.css': 'css', '.scss': 'scss', '.less': 'less',
+  '.sh': 'bash', '.bash': 'bash', '.zsh': 'bash', '.ps1': 'powershell',
+  '.bat': 'dos', '.cmd': 'dos', '.sql': 'sql', '.r': 'r', '.go': 'go', '.rs': 'rust',
+  '.java': 'java', '.kt': 'kotlin', '.kts': 'kotlin', '.swift': 'swift', '.dart': 'dart', '.lua': 'lua',
+  '.c': 'c', '.h': 'c', '.cpp': 'cpp', '.cc': 'cpp', '.hpp': 'cpp',
+  '.cs': 'csharp', '.rb': 'ruby', '.php': 'php', '.tex': 'latex', '.diff': 'diff', '.patch': 'diff',
 };
 const MAX_HIGHLIGHT_CHARS = 50_000;
 const MAX_PREVIEW_CHARS = 200_000;
 const PLAIN_NO_AUTO_HL = new Set(['.log', '.txt', '.csv', '.tsv']);
-
-type XLSXWorkbook = {
-  SheetNames: string[];
-  Sheets: Record<string, unknown>;
-  utils: { sheet_to_html: (s: unknown) => string };
+const PLAIN_NO_AUTO_HL_NAMES = new Set([
+  'license', 'licence', 'readme', 'changelog', 'authors', 'notice',
+  '.gitignore', '.gitattributes', '.dockerignore', '.editorconfig',
+]);
+const NAME_TO_LANG: Record<string, string> = {
+  makefile: 'makefile',
+  dockerfile: 'dockerfile',
+  containerfile: 'dockerfile',
+  gemfile: 'ruby',
+  rakefile: 'ruby',
 };
+const OFFICE_EXT = new Set(['.pdf', '.docx', '.xlsx', '.xls', '.xlsm']);
+
+function extractFileExt(name: string, explicitExt?: string): string {
+  if (explicitExt) return explicitExt.toLowerCase();
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(dot).toLowerCase() : '';
+}
+
+function isTextPreviewTarget(name: string, ext: string): boolean {
+  return TEXT_EXT.has(ext) || TEXT_NAMES.has(name.toLowerCase());
+}
 
 type PdfDocLike = {
   numPages: number;
@@ -109,16 +393,27 @@ export function WorkspaceDrawer({
   open,
   tab,
   agentId,
+  sessionId,
   cwd,
   changes,
   changesLoading,
   previewTarget,
+  isRunning = false,
   onTabChange,
   onClose,
   onRefreshChanges,
   onSelectPreview,
+  onCheckpointRestored,
 }: WorkspaceDrawerProps) {
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
+  const [checkpoints, setCheckpoints] = useState<CheckpointRecord[]>([]);
+  const [checkpointsLoading, setCheckpointsLoading] = useState(false);
+  const [checkpointsError, setCheckpointsError] = useState('');
+  const [cpDiffs, setCpDiffs] = useState<Record<number, RewindPreview>>({});
+  const [cpDiffLoading, setCpDiffLoading] = useState<number | null>(null);
+  const [cpConfirmTurn, setCpConfirmTurn] = useState<number | null>(null);
+  const [cpRestoringTurn, setCpRestoringTurn] = useState<number | null>(null);
+  const cpSeqRef = useRef(0);
   const [treePath, setTreePath] = useState('');
   const [treeParent, setTreeParent] = useState('');
   const [treeEntries, setTreeEntries] = useState<FileTreeEntry[]>([]);
@@ -129,17 +424,20 @@ export function WorkspaceDrawer({
 
   const [previewHtml, setPreviewHtml] = useState('');
   const [previewText, setPreviewText] = useState('');
+  const [previewEmpty, setPreviewEmpty] = useState(false);
   const [previewError, setPreviewError] = useState('');
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewTruncated, setPreviewTruncated] = useState(false);
   const [previewHlSkipped, setPreviewHlSkipped] = useState(false);
+  const [pdfTruncatedTotal, setPdfTruncatedTotal] = useState(0);
   const [highlightedPreviewHtml, setHighlightedPreviewHtml] = useState<string | null>(null);
   const [xlsxSheets, setXlsxSheets] = useState<string[]>([]);
   const [xlsxActive, setXlsxActive] = useState('');
   const [codeWrap, setCodeWrap] = useState(false);
+  const [previewRefreshTick, setPreviewRefreshTick] = useState(0);
   const officeHostRef = useRef<HTMLDivElement | null>(null);
   const mdPreviewRef = useRef<HTMLDivElement | null>(null);
-  const xlsxWbRef = useRef<XLSXWorkbook | null>(null);
+  const xlsxSheetsHtmlRef = useRef<Record<string, string>>({});
   const treeSeqRef = useRef(0);
   const searchSeqRef = useRef(0);
   const loadedRootRef = useRef<{ agentId: string; cwd: string } | null>(null);
@@ -173,14 +471,56 @@ export function WorkspaceDrawer({
     setExpandedDiffs({});
     setPreviewHtml('');
     setPreviewText('');
+    setPreviewEmpty(false);
     setPreviewError('');
     setPreviewTruncated(false);
     setPreviewHlSkipped(false);
+    setPdfTruncatedTotal(0);
     setHighlightedPreviewHtml(null);
     setXlsxSheets([]);
     setXlsxActive('');
-    xlsxWbRef.current = null;
+    xlsxSheetsHtmlRef.current = {};
+    setCheckpoints([]);
+    setCheckpointsError('');
+    setCpDiffs({});
+    setCpConfirmTurn(null);
   }, [agentId]);
+
+  const loadCheckpoints = useCallback(async () => {
+    if (!sessionId) {
+      setCheckpoints([]);
+      setCheckpointsLoading(false);
+      return;
+    }
+    const seq = ++cpSeqRef.current;
+    setCheckpointsLoading(true);
+    setCheckpointsError('');
+    try {
+      const res = await api.listCheckpoints(agentId, sessionId);
+      if (seq !== cpSeqRef.current) return;
+      setCheckpoints(res.checkpoints || []);
+    } catch (err) {
+      if (seq !== cpSeqRef.current) return;
+      if (err instanceof UnauthorizedError) return;
+      setCheckpointsError(err instanceof Error ? err.message : '加载快照失败');
+    } finally {
+      if (seq === cpSeqRef.current) setCheckpointsLoading(false);
+    }
+  }, [agentId, sessionId]);
+
+  useEffect(() => {
+    setCheckpoints([]);
+    setCpDiffs({});
+    setCpConfirmTurn(null);
+    setCheckpointsError('');
+  }, [agentId, sessionId]);
+
+  useEffect(() => {
+    if (!open || !sessionId) return;
+    if (tab === 'checkpoints' || tab === 'changes') {
+      void loadCheckpoints();
+    }
+  }, [open, tab, sessionId, loadCheckpoints, changes]);
 
   const loadDirectory = useCallback(
     async (dirPath: string) => {
@@ -196,6 +536,7 @@ export function WorkspaceDrawer({
         setTreeEntries(res.entries || []);
       } catch (err) {
         if (seq !== treeSeqRef.current) return;
+        if (err instanceof UnauthorizedError) return;
         setTreeError(err instanceof Error ? err.message : '目录加载失败');
       } finally {
         if (seq === treeSeqRef.current) setTreeLoading(false);
@@ -234,8 +575,9 @@ export function WorkspaceDrawer({
         const res = await api.searchFiles(agentId, treePath || cwd || '', q);
         if (seq !== searchSeqRef.current) return;
         setSearchResults(res.items || []);
-      } catch {
+      } catch (err) {
         if (seq !== searchSeqRef.current) return;
+        if (err instanceof UnauthorizedError) return;
         setSearchResults([]);
       }
     }, 220);
@@ -244,31 +586,37 @@ export function WorkspaceDrawer({
 
   // Preview rendering effect
   useEffect(() => {
-    if (!open) {
+    if (!open || tab !== 'preview') {
       loadedPreviewKeyRef.current = '';
       return;
     }
-    if (tab !== 'preview' || !previewTarget) return;
+    if (!previewTarget) return;
     let cancelled = false;
     let pdfDoc: { destroy?: () => void } | null = null;
-    const ext = (previewTarget.ext || `.${previewTarget.name.split('.').pop() || ''}`).toLowerCase();
-    const previewKey = `${agentId}::${previewTarget.path}`;
+    const ac = new AbortController();
+    const cleanupFns: Array<() => void> = [];
+    const ext = extractFileExt(previewTarget.name, previewTarget.ext);
+    const isText = isTextPreviewTarget(previewTarget.name, ext);
+    const previewKey = `${agentId}::${previewTarget.path}::${previewRefreshTick}`;
     const canCache =
-      TEXT_EXT.has(ext) || IMAGE_EXT.has(ext) || VIDEO_EXT.has(ext) || AUDIO_EXT.has(ext);
+      isText || IMAGE_EXT.has(ext) || VIDEO_EXT.has(ext) || AUDIO_EXT.has(ext);
     if (canCache && loadedPreviewKeyRef.current === previewKey) {
       return;
     }
-    const url = buildFileUrl(previewTarget.path, agentId, false);
+    const baseUrl = buildFileUrl(previewTarget.path, agentId, false);
+    const url = previewRefreshTick > 0 ? `${baseUrl}&_r=${previewRefreshTick}` : baseUrl;
 
     setPreviewHtml('');
     setPreviewText('');
+    setPreviewEmpty(false);
     setPreviewError('');
     setPreviewTruncated(false);
     setPreviewHlSkipped(false);
+    setPdfTruncatedTotal(0);
     setHighlightedPreviewHtml(null);
     setXlsxSheets([]);
     setXlsxActive('');
-    xlsxWbRef.current = null;
+    xlsxSheetsHtmlRef.current = {};
     if (officeHostRef.current) officeHostRef.current.innerHTML = '';
 
     if (IMAGE_EXT.has(ext) || VIDEO_EXT.has(ext) || AUDIO_EXT.has(ext)) {
@@ -280,8 +628,8 @@ export function WorkspaceDrawer({
     const run = async () => {
       setPreviewLoading(true);
       try {
-        if (TEXT_EXT.has(ext)) {
-          const resp = await fetch(url, { credentials: 'same-origin' });
+        if (isText) {
+          const resp = await fetchAuthorized(url, { cache: 'no-cache', signal: ac.signal });
           if (!resp.ok) throw new Error(`读取失败 (${resp.status})`);
           const buf = await resp.arrayBuffer();
           let txt = '';
@@ -296,7 +644,9 @@ export function WorkspaceDrawer({
           }
           if (cancelled) return;
           loadedPreviewKeyRef.current = previewKey;
-          if (ext === '.md' || ext === '.markdown') {
+          if (!txt) {
+            setPreviewEmpty(true);
+          } else if (ext === '.md' || ext === '.markdown') {
             setPreviewHtml(
               renderMarkdownHtml(txt, {
                 baseFilePath: previewTarget.path,
@@ -311,18 +661,36 @@ export function WorkspaceDrawer({
         }
 
         if (ext === '.pdf') {
-          loadCssOnce('vendor/pdf_viewer.min.css');
-          await loadScriptOnce('vendor/pdf.min.js');
+          loadCssOnce(apiUrl('/vendor/pdf_viewer.min.css'));
+          await loadScriptOnce(apiUrl('/vendor/pdf.min.js'));
           if (cancelled || !officeHostRef.current) return;
           const pdfjsLib = (window as unknown as { pdfjsLib: PdfJsLibLike }).pdfjsLib;
-          pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
-          const doc = await pdfjsLib.getDocument({ url, isEvalSupported: false }).promise;
+          pdfjsLib.GlobalWorkerOptions.workerSrc = apiUrl('/vendor/pdf.worker.min.js');
+          let doc: PdfDocLike;
+          try {
+            doc = await pdfjsLib.getDocument({ url, isEvalSupported: false }).promise;
+          } catch (pdfErr) {
+            if ((pdfErr as { status?: number } | null)?.status === 401) {
+              notifyUnauthorized();
+              throw new UnauthorizedError();
+            }
+            throw pdfErr;
+          }
+          if (cancelled || !officeHostRef.current) {
+            try { doc.destroy?.(); } catch { /* ignore */ }
+            return;
+          }
           pdfDoc = doc;
           const host = officeHostRef.current;
+          host.innerHTML = '';
           const maxPages = Math.min(doc.numPages, 15);
+          if (doc.numPages > maxPages) {
+            setPdfTruncatedTotal(doc.numPages);
+          }
           for (let p = 1; p <= maxPages; p++) {
             if (cancelled) break;
             const page = await doc.getPage(p);
+            if (cancelled) break;
             const vp = page.getViewport({ scale: 1.35 });
             const canvas = document.createElement('canvas');
             canvas.width = vp.width;
@@ -330,53 +698,135 @@ export function WorkspaceDrawer({
             canvas.style.width = '100%';
             canvas.style.height = 'auto';
             canvas.style.marginBottom = '10px';
-            host.appendChild(canvas);
             const ctx = canvas.getContext('2d');
             if (ctx) await page.render({ canvasContext: ctx, viewport: vp }).promise;
+            if (cancelled) break;
+            host.appendChild(canvas);
           }
           return;
         }
 
         if (ext === '.docx') {
-          await loadScriptOnce('vendor/jszip.min.js');
-          await loadScriptOnce('vendor/docx-preview.min.js');
-          const resp = await fetch(url, { credentials: 'same-origin' });
+          const [jszipSrc, docxSrc, resp] = await Promise.all([
+            fetchScriptTextOnce(apiUrl('/vendor/jszip.min.js')),
+            fetchScriptTextOnce(apiUrl('/vendor/docx-preview.min.js')),
+            fetchAuthorized(url, { cache: 'no-cache', signal: ac.signal }),
+          ]);
           if (!resp.ok) throw new Error(`读取失败 (${resp.status})`);
-          const blob = await resp.blob();
+          const buf = await resp.arrayBuffer();
           if (cancelled || !officeHostRef.current) return;
-          const docx = (window as unknown as { docx: { renderAsync: (b: Blob, el: HTMLElement, style?: unknown, opts?: { useBase64URL?: boolean }) => Promise<void> } }).docx;
-          await docx.renderAsync(blob, officeHostRef.current, undefined, { useBase64URL: true });
+
+          const host = officeHostRef.current;
+          host.innerHTML = '';
+          const nonce = makeRandomToken();
+          const token = makeRandomToken();
+          const iframe = document.createElement('iframe');
+          iframe.setAttribute('sandbox', 'allow-scripts');
+          iframe.setAttribute('referrerpolicy', 'no-referrer');
+          iframe.title = previewTarget.name;
+          iframe.style.width = '100%';
+          iframe.style.height = '520px';
+          iframe.style.border = '0';
+          iframe.style.display = 'block';
+          iframe.style.borderRadius = '6px';
+          iframe.style.background = '#ffffff';
+
+          await new Promise<void>((resolve, reject) => {
+            let settled = false;
+            let sentBuffer = false;
+            const timer = window.setTimeout(() => {
+              if (!settled) {
+                settled = true;
+                reject(new Error('Word 文档预览超时，可点击右上角下载查看'));
+              }
+            }, 15_000);
+
+            const onMessage = (ev: MessageEvent<{ type?: string; token?: string; height?: number; message?: string }>) => {
+              if (ev.source !== iframe.contentWindow) return;
+              const d = ev.data;
+              if (!d || d.token !== token) return;
+              if (d.type === 'docx-boot' && !sentBuffer) {
+                sentBuffer = true;
+                iframe.contentWindow?.postMessage({ type: 'docx-render', token, buffer: buf }, '*', [buf]);
+              } else if (d.type === 'docx-ready') {
+                if (typeof d.height === 'number' && Number.isFinite(d.height) && d.height > 0) {
+                  iframe.style.height = `${Math.min(Math.max(Math.ceil(d.height) + 12, 280), 4000)}px`;
+                }
+                if (!settled) {
+                  settled = true;
+                  window.clearTimeout(timer);
+                  resolve();
+                }
+              } else if (d.type === 'docx-height') {
+                if (typeof d.height === 'number' && Number.isFinite(d.height) && d.height > 0) {
+                  iframe.style.height = `${Math.min(Math.max(Math.ceil(d.height) + 12, 280), 4000)}px`;
+                }
+              } else if (d.type === 'docx-error') {
+                if (!settled) {
+                  settled = true;
+                  window.clearTimeout(timer);
+                  reject(new Error(d.message || 'Word 文档预览失败'));
+                }
+              }
+            };
+
+            window.addEventListener('message', onMessage);
+            cleanupFns.push(() => {
+              window.clearTimeout(timer);
+              window.removeEventListener('message', onMessage);
+              if (!settled) {
+                settled = true;
+                resolve();
+              }
+            });
+
+            iframe.srcdoc = buildDocxSandboxHtml(nonce, token, jszipSrc, docxSrc);
+            host.appendChild(iframe);
+          });
           return;
         }
 
         if (ext === '.xlsx' || ext === '.xls' || ext === '.xlsm') {
-          await loadScriptOnce('vendor/xlsx.full.min.js');
-          const resp = await fetch(url, { credentials: 'same-origin' });
+          const resp = await fetchAuthorized(url, { cache: 'no-cache', signal: ac.signal });
           if (!resp.ok) throw new Error(`读取失败 (${resp.status})`);
           const buf = await resp.arrayBuffer();
           if (cancelled || !officeHostRef.current) return;
-          const XLSX = (window as unknown as { XLSX: { read: (d: ArrayBuffer, o: { type: string }) => XLSXWorkbook; utils: XLSXWorkbook['utils'] } }).XLSX;
-          const wb = XLSX.read(buf, { type: 'array' });
-          xlsxWbRef.current = wb;
-          const names = wb.SheetNames || [];
+          const parsed = await parseXlsxInWorkerOrFallback(
+            buf,
+            apiUrl('/vendor/xlsx.full.min.js'),
+            ac.signal
+          );
+          if (cancelled || !officeHostRef.current) return;
+          const sanitizedMap: Record<string, string> = Object.create(null);
+          for (const name of parsed.sheetNames) {
+            const rawHtml = parsed.htmlBySheet[name];
+            if (rawHtml) {
+              sanitizedMap[name] = DOMPurify.sanitize(rawHtml, {
+                USE_PROFILES: { html: true },
+              });
+            }
+          }
+          xlsxSheetsHtmlRef.current = sanitizedMap;
+          const names = parsed.sheetNames;
           setXlsxSheets(names);
           const first = names[0];
           if (first) {
-            const rawHtml = XLSX.utils.sheet_to_html(wb.Sheets[first]);
             setXlsxActive(first);
-            officeHostRef.current.innerHTML = DOMPurify.sanitize(rawHtml, {
-              USE_PROFILES: { html: true },
-            });
+            officeHostRef.current.innerHTML = sanitizedMap[first] || '';
           }
           return;
         }
 
         setPreviewError('该文件格式暂不支持内置预览，可点击右上角下载。');
       } catch (err) {
-        if (!cancelled) {
-          loadedPreviewKeyRef.current = '';
-          setPreviewError(err instanceof Error ? err.message : '预览失败');
+        if (cancelled || ac.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return;
         }
+        if (err instanceof UnauthorizedError) {
+          return;
+        }
+        loadedPreviewKeyRef.current = '';
+        setPreviewError(err instanceof Error ? err.message : '预览失败');
       } finally {
         if (!cancelled) setPreviewLoading(false);
       }
@@ -385,13 +835,21 @@ export function WorkspaceDrawer({
     void run();
     return () => {
       cancelled = true;
+      ac.abort();
+      for (const fn of cleanupFns) {
+        try {
+          fn();
+        } catch {
+          // ignore cleanup errors
+        }
+      }
       try {
         pdfDoc?.destroy?.();
       } catch {
         // ignore pdf cleanup errors
       }
     };
-  }, [open, tab, previewTarget, agentId]);
+  }, [open, tab, previewTarget, agentId, previewRefreshTick]);
 
   useEffect(() => {
     if (!open || tab !== 'preview' || !previewHtml) return;
@@ -399,8 +857,9 @@ export function WorkspaceDrawer({
   }, [open, tab, previewHtml]);
 
   const previewExt = previewTarget
-    ? (previewTarget.ext || `.${previewTarget.name.split('.').pop() || ''}`).toLowerCase()
+    ? extractFileExt(previewTarget.name, previewTarget.ext)
     : '';
+  const previewBaseName = previewTarget ? previewTarget.name.toLowerCase() : '';
 
   useEffect(() => {
     if (!previewText) {
@@ -417,11 +876,11 @@ export function WorkspaceDrawer({
     setPreviewHlSkipped(false);
     void loadHljs().then((hljs) => {
       if (cancelled) return;
-      const lang = EXT_TO_LANG[previewExt];
+      const lang = EXT_TO_LANG[previewExt] || NAME_TO_LANG[previewBaseName];
       try {
         if (lang && hljs.getLanguage(lang)) {
           setHighlightedPreviewHtml(hljs.highlight(previewText, { language: lang }).value);
-        } else if (PLAIN_NO_AUTO_HL.has(previewExt)) {
+        } else if (PLAIN_NO_AUTO_HL.has(previewExt) || PLAIN_NO_AUTO_HL_NAMES.has(previewBaseName)) {
           setHighlightedPreviewHtml(null);
         } else {
           setHighlightedPreviewHtml(hljs.highlightAuto(previewText).value);
@@ -433,22 +892,24 @@ export function WorkspaceDrawer({
     return () => {
       cancelled = true;
     };
-  }, [previewText, previewExt]);
+  }, [previewText, previewExt, previewBaseName]);
 
   const renderXlsxSheet = (name: string) => {
-    const wb = xlsxWbRef.current;
-    if (!wb || !officeHostRef.current) return;
-    const sh = wb.Sheets[name];
-    if (!sh) return;
-    const rawHtml = wb.utils.sheet_to_html(sh);
-    officeHostRef.current.innerHTML = DOMPurify.sanitize(rawHtml, { USE_PROFILES: { html: true } });
+    const html = xlsxSheetsHtmlRef.current[name];
+    if (html === undefined || !officeHostRef.current) return;
+    officeHostRef.current.innerHTML = html;
     setXlsxActive(name);
   };
 
   if (!open) return null;
 
   const isCodePreview = Boolean(previewText && !previewLoading && !previewError && !previewHtml);
-  const previewUrl = previewTarget ? buildFileUrl(previewTarget.path, agentId, false) : '';
+  const isOfficePreview = Boolean(previewTarget && !previewError && OFFICE_EXT.has(previewExt));
+  const basePreviewUrl = previewTarget ? buildFileUrl(previewTarget.path, agentId, false) : '';
+  const previewUrl =
+    basePreviewUrl && previewRefreshTick > 0
+      ? `${basePreviewUrl}&_r=${previewRefreshTick}`
+      : basePreviewUrl;
 
   const listToRender = searchResults !== null ? searchResults : treeEntries;
 
@@ -457,7 +918,7 @@ export function WorkspaceDrawer({
       <div className="drawer-backdrop" onClick={onClose} aria-hidden="true" />
       <aside className="workspace-drawer" aria-label="工作区面板">
       <div className="drawer-head">
-        <div className="drawer-tabs" role="tablist">
+        <div className="drawer-tabs" role="tablist" aria-label="工作区面板标签">
           <button
             type="button"
             role="tab"
@@ -478,6 +939,18 @@ export function WorkspaceDrawer({
             onClick={() => onTabChange('files')}
           >
             <span>文件</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'checkpoints'}
+            className={`drawer-tab${tab === 'checkpoints' ? ' active' : ''}`}
+            onClick={() => onTabChange('checkpoints')}
+          >
+            <span>快照</span>
+            {checkpoints.length > 0 ? (
+              <span className="tabular count-text">{checkpoints.length}</span>
+            ) : null}
           </button>
           <button
             type="button"
@@ -660,7 +1133,9 @@ export function WorkspaceDrawer({
             ) : treeError ? (
               <div style={{ color: 'var(--danger)', fontSize: 'var(--text-sm)' }}>{treeError}</div>
             ) : listToRender.length === 0 ? (
-              <div style={{ color: 'var(--fg-muted)', fontSize: 'var(--text-sm)' }}>目录为空</div>
+              <div style={{ color: 'var(--fg-muted)', fontSize: 'var(--text-sm)' }}>
+                {searchResults !== null ? '未找到匹配文件' : '目录为空'}
+              </div>
             ) : (
               listToRender.map((entry) => (
                 <button
@@ -689,6 +1164,190 @@ export function WorkspaceDrawer({
           </div>
         ) : null}
 
+        {tab === 'checkpoints' ? (
+          <div>
+            <div className="diff-summary-bar">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                <History size={14} />
+                <span>文件检查点（仅还原文件，保留对话）</span>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                title="刷新快照列表"
+                aria-label="刷新快照列表"
+                onClick={() => void loadCheckpoints()}
+              >
+                <RefreshCw size={14} />
+              </button>
+            </div>
+
+            {!sessionId ? (
+              <div style={{ color: 'var(--fg-muted)', fontSize: 'var(--text-sm)' }}>
+                请先打开一个会话查看文件快照。
+              </div>
+            ) : checkpointsLoading && checkpoints.length === 0 ? (
+              <div style={{ color: 'var(--fg-muted)', fontSize: 'var(--text-sm)' }}>
+                正在加载快照记录...
+              </div>
+            ) : checkpointsError ? (
+              <div style={{ color: 'var(--danger)', fontSize: 'var(--text-sm)' }}>
+                {checkpointsError}
+              </div>
+            ) : checkpoints.length === 0 ? (
+              <div style={{ color: 'var(--fg-muted)', fontSize: 'var(--text-sm)', lineHeight: 1.5 }}>
+                发送任务后将自动为工作区建立零污染文件快照，可随时将代码恢复至任意轮次前并保留对话历史。
+              </div>
+            ) : (
+              <div className="cp-list">
+                {checkpoints.map((cp) => {
+                  const diffPreview = cpDiffs[cp.turn_index];
+                  const isDiffBusy = cpDiffLoading === cp.turn_index;
+                  const isConfirming = cpConfirmTurn === cp.turn_index;
+                  const isRestoring = cpRestoringTurn === cp.turn_index;
+                  return (
+                    <div key={cp.turn_index} className="cp-card">
+                      <div className="cp-card-head">
+                        <span className="cp-turn-badge tabular">第 {cp.turn_index + 1} 轮前</span>
+                        <span className="cp-time">
+                          {cp.captured_at ? formatRelativeTime(cp.captured_at) : ''}
+                        </span>
+                      </div>
+                      <div className="cp-card-prompt" title={cp.prompt || ''}>
+                        {cp.prompt || '（未记录指令摘要）'}
+                      </div>
+                      {!cp.has_tree && cp.reason ? (
+                        <div className="cp-card-note">{cp.reason}</div>
+                      ) : null}
+                      {diffPreview ? (
+                        <div className="cp-diff-box">
+                          {diffPreview.has_checkpoint ? (
+                            diffPreview.files && diffPreview.files.length > 0 ? (
+                              diffPreview.files.map((f) => (
+                                <div key={`${f.action}:${f.path}`} className="cp-diff-row mono">
+                                  <span className="cp-diff-act">
+                                    {f.action === 'delete'
+                                      ? '删'
+                                      : f.action === 'restore'
+                                        ? '增'
+                                        : '改'}
+                                  </span>
+                                  <span className="tree-name">{f.path}</span>
+                                </div>
+                              ))
+                            ) : (
+                              <div className="cp-card-note">
+                                {diffPreview.reason || '当前文件与该快照一致'}
+                              </div>
+                            )
+                          ) : (
+                            <div className="cp-card-note">
+                              {diffPreview.reason || '暂无可用差异'}
+                            </div>
+                          )}
+                        </div>
+                      ) : null}
+                      {cp.has_tree ? (
+                        <div className="cp-card-actions">
+                          <button
+                            type="button"
+                            className="header-pill-btn"
+                            disabled={isDiffBusy || cpRestoringTurn !== null}
+                            onClick={async () => {
+                              if (diffPreview) {
+                                setCpDiffs((prev) => {
+                                  const next = { ...prev };
+                                  delete next[cp.turn_index];
+                                  return next;
+                                });
+                                return;
+                              }
+                              setCpDiffLoading(cp.turn_index);
+                              setCheckpointsError('');
+                              try {
+                                const prevRes = await api.getRewindPreview(
+                                  agentId,
+                                  sessionId,
+                                  cp.turn_index
+                                );
+                                setCpDiffs((prev) => ({ ...prev, [cp.turn_index]: prevRes }));
+                              } catch (err) {
+                                if (err instanceof UnauthorizedError) return;
+                                setCheckpointsError(
+                                  err instanceof Error ? err.message : '扫描快照差异失败'
+                                );
+                              } finally {
+                                setCpDiffLoading(null);
+                              }
+                            }}
+                          >
+                            {isDiffBusy ? '扫描中...' : diffPreview ? '收起差异' : '查看差异'}
+                          </button>
+
+                          {isConfirming ? (
+                            <div className="cp-confirm-row">
+                              <button
+                                type="button"
+                                className="header-pill-btn"
+                                disabled={isRestoring}
+                                onClick={() => setCpConfirmTurn(null)}
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-primary btn-sm btn-danger"
+                                disabled={isRunning || isRestoring}
+                                onClick={async () => {
+                                  setCpRestoringTurn(cp.turn_index);
+                                  setCheckpointsError('');
+                                  try {
+                                    const fres = await api.restoreCheckpoint(
+                                      agentId,
+                                      sessionId,
+                                      cp.turn_index,
+                                      false
+                                    );
+                                    setCpConfirmTurn(null);
+                                    setCpDiffs({});
+                                    onRefreshChanges();
+                                    void loadCheckpoints();
+                                    onCheckpointRestored?.(fres);
+                                  } catch (err) {
+                                    if (err instanceof UnauthorizedError) return;
+                                    setCheckpointsError(
+                                      err instanceof Error ? err.message : '还原文件失败'
+                                    );
+                                  } finally {
+                                    setCpRestoringTurn(null);
+                                  }
+                                }}
+                              >
+                                {isRestoring ? '还原中...' : '确认还原'}
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="header-pill-btn"
+                              disabled={isRunning || cpRestoringTurn !== null}
+                              title={isRunning ? '任务运行中，请先停止后再还原文件' : '仅还原工作区文件'}
+                              onClick={() => setCpConfirmTurn(cp.turn_index)}
+                            >
+                              <RotateCcw size={13} />
+                              <span>还原文件</span>
+                            </button>
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : null}
+
         {tab === 'preview' ? (
           <div className={`preview-pane${isCodePreview ? ' is-code' : ''}`}>
             {!previewTarget ? (
@@ -702,6 +1361,18 @@ export function WorkspaceDrawer({
                     {previewTarget.name}
                   </span>
                   <div className="preview-toolbar-actions">
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="刷新预览"
+                      aria-label="刷新预览"
+                      onClick={() => {
+                        loadedPreviewKeyRef.current = '';
+                        setPreviewRefreshTick((n) => n + 1);
+                      }}
+                    >
+                      <RefreshCw size={14} />
+                    </button>
                     {isCodePreview ? (
                       <button
                         type="button"
@@ -743,12 +1414,17 @@ export function WorkspaceDrawer({
                   <div className="preview-truncate-note">文件内容超过 200,000 字符，已截断显示</div>
                 ) : previewHlSkipped ? (
                   <div className="preview-truncate-note">文件内容超过 50,000 字符，已跳过语法高亮以保持流畅</div>
+                ) : pdfTruncatedTotal > 0 ? (
+                  <div className="preview-truncate-note">
+                    PDF 共 {pdfTruncatedTotal} 页，当前仅预览前 15 页，可点击右上角下载查看完整文档
+                  </div>
                 ) : null}
 
                 <div className={`preview-frame${isCodePreview ? ' is-code' : ''}`}>
                   {previewLoading ? (
-                    <div style={{ color: 'var(--fg-muted)', fontSize: 'var(--text-sm)' }}>正在渲染预览...</div>
-                  ) : previewError ? (
+                    <div style={{ color: 'var(--fg-muted)', fontSize: 'var(--text-sm)', marginBottom: 8 }}>正在渲染预览...</div>
+                  ) : null}
+                  {previewError ? (
                     <div style={{ color: 'var(--fg-muted)', fontSize: 'var(--text-sm)' }}>{previewError}</div>
                   ) : IMAGE_EXT.has(previewExt) ? (
                     <img src={previewUrl} alt={previewTarget.name} />
@@ -756,6 +1432,8 @@ export function WorkspaceDrawer({
                     <video src={previewUrl} controls />
                   ) : AUDIO_EXT.has(previewExt) ? (
                     <audio src={previewUrl} controls />
+                  ) : previewEmpty ? (
+                    <div style={{ color: 'var(--fg-muted)', fontSize: 'var(--text-sm)' }}>文件为空（0 字节）</div>
                   ) : previewHtml ? (
                     <div
                       ref={mdPreviewRef}
@@ -784,9 +1462,8 @@ export function WorkspaceDrawer({
                         {previewText}
                       </pre>
                     )
-                  ) : (
-                    <div ref={officeHostRef} />
-                  )}
+                  ) : null}
+                  <div ref={officeHostRef} hidden={!isOfficePreview} />
                 </div>
               </>
             )}

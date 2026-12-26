@@ -2,7 +2,7 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
     <meta name="color-scheme" content="light dark" />
     <script>
       try {
@@ -24,8 +24,10 @@
         var hasKey = function (m, k) { return Boolean(k) && Object.prototype.hasOwnProperty.call(m, k); };
         var ag = new URLSearchParams(location.search).get("agent") || "";
         if (!hasKey(MAP, ag)) {
-          var seg = location.pathname.replace(/^\/v2\/?/, "/").split("/").filter(Boolean)[0] || "";
-          ag = hasKey(MAP, seg) ? seg : (localStorage.getItem("arc2-active-agent") || "");
+          var segs = location.pathname.split("/").filter(Boolean);
+          if (segs.length && segs[segs.length - 1] === "index.html") segs.pop();
+          var lastSeg = segs[segs.length - 1] || "";
+          ag = hasKey(MAP, lastSeg) ? lastSeg : (localStorage.getItem("arc2-active-agent") || "");
         }
         var href = hasKey(MAP, ag) ? MAP[ag] : "";
         if (href) {

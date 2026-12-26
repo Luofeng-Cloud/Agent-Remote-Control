@@ -15,20 +15,25 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .base import BaseAdapter, stat_sig
+from .base import BaseAdapter, is_live_already_persisted, stat_sig
 from shared.events import EVENT_BUS
 from shared.files import register_allowed_files
 from shared.paths import build_file_entry, extract_files_from_value, extract_paths_from_text
+from shared.rewind import atomic_write_lines, backup_file
 from shared.proc import (
     atomic_write_json,
     close_proc_pipes,
+    drain_stream_bounded,
     kill_proc_tree,
     parse_env_file,
     parse_extra_roots,
+    parse_ts,
     popen_extra_kwargs,
     prune_dict_fifo,
     prune_jobs_dict,
     read_json_safe,
+    resolve_cli_cmd,
+    validate_model_id,
 )
 
 ARC2_ROOT = Path(__file__).resolve().parent.parent
@@ -140,6 +145,9 @@ def _wrap_dsh_path(p: Path | str) -> list[str] | None:
     if suffix in (".js", ".cjs", ".mjs"):
         return [_node_bin(), str(path)]
     if suffix in (".cmd", ".bat") and os.name == "nt":
+        resolved = resolve_cli_cmd(str(path), _node_bin())
+        if len(resolved) >= 2 or not resolved[0].lower().endswith((".cmd", ".bat")):
+            return resolved
         return ["cmd", "/c", str(path)]
     return [str(path)]
 
@@ -216,14 +224,7 @@ def _default_cwd() -> str:
 
 
 def _parse_ts(val: Any) -> float:
-    if isinstance(val, (int, float)):
-        return float(val) / 1000.0 if val > 1e12 else float(val)
-    if not isinstance(val, str) or not val:
-        return 0.0
-    try:
-        return datetime.fromisoformat(val.replace("Z", "+00:00")).timestamp()
-    except Exception:
-        return 0.0
+    return parse_ts(val)
 
 
 def _credential_status() -> dict[str, bool]:
@@ -435,8 +436,9 @@ def _parse_v4_session(sid: str, fp: Path) -> dict[str, Any]:
     tool_call_names: dict[str, str] = {}
     idx = 0
 
-    for line in raw.splitlines():
-        line = line.strip()
+    is_compressed = fp.name.endswith(".zstd")
+    for line_idx, raw_line in enumerate(raw.splitlines()):
+        line = raw_line.strip()
         if not line:
             continue
         try:
@@ -508,13 +510,16 @@ def _parse_v4_session(sid: str, fp: Path) -> dict[str, Any]:
             if not title:
                 title = body_txt.splitlines()[0][:50]
             idx += 1
-            messages.append({
+            umsg: dict[str, Any] = {
                 "id": idx,
                 "role": "user",
                 "content": body_txt,
                 "files": files,
                 "timestamp": ev_time or None,
-            })
+            }
+            if not is_compressed:
+                umsg["rewind_token"] = f"line:{line_idx}"
+            messages.append(umsg)
         elif ev_type == "assistant/message":
             msg = data.get("message") if isinstance(data.get("message"), dict) else {}
             src = msg.get("source") if isinstance(msg.get("source"), dict) else {}
@@ -658,6 +663,9 @@ class DeepSeekAdapter(BaseAdapter):
         with _JOBS_LOCK:
             return set(_SESSION_JOB.keys())
 
+    def default_cwd(self) -> str:
+        return _default_cwd()
+
     def capabilities(self) -> dict[str, Any]:
         return {
             "models": True,
@@ -666,7 +674,7 @@ class DeepSeekAdapter(BaseAdapter):
             "rename": True,
             "archive": True,
             "pin": True,
-            "rewind": False,
+            "rewind": True,
             "upload_file": False,
             "upload_image": False,
         }
@@ -675,7 +683,8 @@ class DeepSeekAdapter(BaseAdapter):
         now = time.time()
         with _HEALTH_LOCK:
             cached = _HEALTH_CACHE.get("val")
-            if cached is not None and now - float(_HEALTH_CACHE.get("t") or 0.0) < 60.0:
+            eff_ttl = 60.0 if (isinstance(cached, dict) and cached.get("ok")) else 5.0
+            if cached is not None and now - float(_HEALTH_CACHE.get("t") or 0.0) < eff_ttl:
                 return cached
             cmd = _dsh_cmd()
             cli_ok = _dsh_cli_ok(cmd)
@@ -886,17 +895,25 @@ class DeepSeekAdapter(BaseAdapter):
         ov = self._load_meta().get(sid) or {}
         scan_map = _scan_session_files()
         fp = scan_map.get(sid)
+        if fp is None or not fp.is_file():
+            scan_map = _scan_session_files(force=True)
+            fp = scan_map.get(sid)
         parsed: dict[str, Any] = {}
+        parse_error = ""
         if fp and fp.is_file():
             try:
                 parsed = _parse_v4_session(sid, fp)
-            except Exception:
+            except Exception as exc:
+                parse_error = str(exc)
                 parsed = {}
         if parsed.get("is_subagent"):
             return 404, {"error": "会话不存在"}
 
+        with _JOBS_LOCK:
+            active_jid = _SESSION_JOB.get(sid)
+        live = _LIVE_BUFFERS.get(sid)
         rec = self._read_projcache(sid)
-        has_any = bool(parsed or rec or ov)
+        has_any = bool(parsed or rec or ov or fp or active_jid or live)
         if not has_any:
             return 404, {"error": "会话不存在"}
 
@@ -913,21 +930,10 @@ class DeepSeekAdapter(BaseAdapter):
         model = ov.get("model") or str(parsed.get("model") or "") or pc_model or _detect_default_model()
         msgs: list[dict[str, Any]] = list(parsed.get("messages") or [])
 
-        live = _LIVE_BUFFERS.get(sid)
         if live and (live.get("content") or live.get("reasoning")):
             live_content = str(live.get("content") or "").strip()
             live_reason = str(live.get("reasoning") or "").strip()
-            already_persisted = False
-            for m in reversed(msgs):
-                if m.get("role") == "user":
-                    break
-                if m.get("role") == "assistant":
-                    mc = str(m.get("content") or "").strip()
-                    mr = str(m.get("reasoning") or "").strip()
-                    if (not live_content or live_content in mc or mc in live_content) and (not live_reason or live_reason in mr or mr in live_reason):
-                        already_persisted = True
-                    break
-            if not already_persisted:
+            if not is_live_already_persisted(msgs, live_content, live_reason):
                 msgs.append({
                     "id": len(msgs) + 1,
                     "role": "assistant",
@@ -937,7 +943,14 @@ class DeepSeekAdapter(BaseAdapter):
                     "files": [],
                 })
 
-        if parsed.get("last_error") and not msgs:
+        if parse_error and not msgs:
+            msgs.append({
+                "id": 1,
+                "role": "assistant",
+                "content": f"⚠️ 会话历史解析失败：{parse_error}",
+                "files": [],
+            })
+        elif parsed.get("last_error") and not msgs:
             msgs.append({
                 "id": 1,
                 "role": "assistant",
@@ -945,8 +958,11 @@ class DeepSeekAdapter(BaseAdapter):
                 "files": [],
             })
 
-        with _JOBS_LOCK:
-            active_jid = _SESSION_JOB.get(sid)
+        visible = msgs[-250:]
+        total_users = sum(1 for m in msgs if m.get("role") == "user")
+        visible_users = sum(1 for m in visible if m.get("role") == "user")
+        user_turn_offset = max(0, total_users - visible_users)
+
         return 200, {
             "session": {
                 "id": sid,
@@ -955,11 +971,74 @@ class DeepSeekAdapter(BaseAdapter):
                 "cwd": cwd,
                 "model": model,
                 "message_count": len(msgs),
+                "user_turn_offset": user_turn_offset,
                 "active_job_id": active_jid,
                 "status": "running" if active_jid else "idle",
             },
-            "messages": msgs[-250:],
+            "messages": visible,
         }
+
+    def count_user_turns(self, sid: str) -> int | None:
+        scan_map = _scan_session_files()
+        fp = scan_map.get(sid)
+        if fp is None or not fp.is_file():
+            scan_map = _scan_session_files(force=True)
+            fp = scan_map.get(sid)
+        if fp and fp.is_file():
+            try:
+                parsed = _parse_v4_session(sid, fp)
+                return sum(1 for m in (parsed.get("messages") or []) if m.get("role") == "user")
+            except Exception:
+                pass
+        return super().count_user_turns(sid)
+
+    def rewind_session(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if sid in self.active_session_ids():
+            return 409, {"error": "当前会话正在运行，请先停止后再撤回"}
+        scan_map = _scan_session_files()
+        fp = scan_map.get(sid)
+        if fp is None or not fp.is_file():
+            scan_map = _scan_session_files(force=True)
+            fp = scan_map.get(sid)
+        if not fp or not fp.is_file():
+            return 404, {"error": "会话记录文件不存在"}
+        if fp.name.endswith(".zstd"):
+            return 400, {"error": "该会话为压缩归档文件，暂不支持原地截断，请使用分支重开或仅还原文件"}
+        token = str(body.get("rewind_token") or "").strip()
+        m = re.fullmatch(r"line:(\d+)", token)
+        if not m:
+            return 400, {"error": "无效的撤回定位信息"}
+        cut_idx = int(m.group(1))
+        try:
+            lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            return 500, {"error": f"读取会话文件失败：{exc}"}
+        if cut_idx < 0 or cut_idx >= len(lines):
+            return 400, {"error": "撤回位置超出会话记录范围"}
+        try:
+            obj = json.loads(lines[cut_idx].strip())
+        except Exception:
+            return 400, {"error": "目标消息记录损坏，无法撤回"}
+        if not isinstance(obj, dict) or obj.get("type") != "user/message":
+            return 400, {"error": "目标位置不是用户消息"}
+        data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+        content = data.get("content") if isinstance(data.get("content"), list) else []
+        texts = [
+            str(b.get("text") or "")
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+        ]
+        restored_text = "\n".join(texts).strip() or str(body.get("fallback_text") or "")
+        if backup_file("deepseek", sid, fp) is None:
+            return 500, {"error": "撤回前备份会话文件失败，已中止撤回操作"}
+        try:
+            atomic_write_lines(fp, lines[:cut_idx])
+        except OSError as exc:
+            return 500, {"error": f"写回会话文件失败：{exc}"}
+        with _CACHE_LOCK:
+            _SESSION_CACHE.pop(sid, None)
+        self._update_meta(sid, updated_at=time.time())
+        return 200, {"ok": True, "text": restored_text, "removed_lines": len(lines) - cut_idx}
 
     def get_job(self, jid: str) -> tuple[int, dict[str, Any]]:
         with _JOBS_LOCK:
@@ -1115,18 +1194,19 @@ class DeepSeekAdapter(BaseAdapter):
                 with _JOBS_LOCK:
                     _JOBS[job_id]["status"] = "done"
                 return
-            timer = threading.Timer(timeout_sec, lambda: kill_proc_tree(proc.pid))
+            timed_out = False
+
+            def _on_timeout() -> None:
+                nonlocal timed_out
+                timed_out = True
+                if proc is not None:
+                    kill_proc_tree(proc.pid)
+
+            timer = threading.Timer(timeout_sec, _on_timeout)
             timer.daemon = True
             timer.start()
 
-            err_lines: list[str] = []
-
-            def _drain() -> None:
-                if proc.stderr:
-                    for rl in iter(proc.stderr.readline, b""):
-                        err_lines.append(rl.decode("utf-8", "replace").strip())
-
-            threading.Thread(target=_drain, daemon=True).start()
+            err_lines, err_thread = drain_stream_bounded(proc.stderr, maxlen=60)
 
             last_error_msg = ""
             final_text_seen = ""
@@ -1235,6 +1315,7 @@ class DeepSeekAdapter(BaseAdapter):
             if aborted_now and proc.poll() is None:
                 kill_proc_tree(proc.pid)
             rc = proc.wait()
+            err_thread.join(timeout=1.0)
             final_status = "done"
             final_error = None
             with _JOBS_LOCK:
@@ -1242,9 +1323,15 @@ class DeepSeekAdapter(BaseAdapter):
                 if aborted:
                     _JOBS[job_id]["status"] = "done"
                     final_status = "aborted"
+                elif timed_out:
+                    _JOBS[job_id]["status"] = "error"
+                    final_error = f"回合超时（>{timeout_sec} 秒）"
+                    _JOBS[job_id]["error"] = final_error
+                    final_status = "error"
                 elif rc != 0 or last_error_msg:
-                    dsh_errs = [ln for ln in err_lines if ln.startswith("dsh:")]
-                    detail_err = last_error_msg or "\n".join(dsh_errs[-5:]) or "\n".join(err_lines[-10:]) or f"dsh 退出码 {rc}"
+                    err_list = list(err_lines)
+                    dsh_errs = [ln for ln in err_list if ln.startswith("dsh:")]
+                    detail_err = last_error_msg or "\n".join(dsh_errs[-5:]) or "\n".join(err_list[-10:]) or f"dsh 退出码 {rc}"
                     _JOBS[job_id]["status"] = "error"
                     final_error = detail_err
                     _JOBS[job_id]["error"] = final_error
@@ -1282,13 +1369,17 @@ class DeepSeekAdapter(BaseAdapter):
             for bs in bound_sids:
                 if bs:
                     _LIVE_BUFFERS.pop(bs, None)
+            with _CACHE_LOCK:
+                _SCAN_CACHE["t"] = 0.0
             end_status = "idle"
+            end_error = None
             with _JOBS_LOCK:
                 j = _JOBS.get(job_id) or {}
                 j["ended_at"] = time.time()
                 j["pid"] = None
                 if j.get("status") == "error":
                     end_status = "error"
+                    end_error = j.get("error")
                 if target_sid and _SESSION_JOB.get(target_sid) == job_id:
                     _SESSION_JOB.pop(target_sid, None)
                 for bs in bound_sids:
@@ -1297,6 +1388,7 @@ class DeepSeekAdapter(BaseAdapter):
             if target_sid:
                 EVENT_BUS.publish("global", "session_status", {
                     "agent": "deepseek", "session_id": target_sid, "job_id": job_id, "status": end_status,
+                    **({"error": end_error} if end_status == "error" and end_error else {}),
                 })
 
     def _enqueue(self, sid: str | None, text: str, is_new: bool = False, **kw: Any) -> tuple[int, dict[str, Any]]:
@@ -1329,19 +1421,26 @@ class DeepSeekAdapter(BaseAdapter):
         text = str(body.get("text") or "").strip()
         if not text:
             return 400, {"error": "消息不能为空"}
+        try:
+            model = validate_model_id(str(body.get("model") or "")) or None
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         return self._enqueue(
             None,
             text,
             is_new=True,
             cwd=str(body.get("cwd") or "").strip() or None,
-            model=str(body.get("model") or "").strip() or None,
+            model=model,
         )
 
     def send_message(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         text = str(body.get("text") or "").strip()
         if not text:
             return 400, {"error": "消息不能为空"}
-        model = str(body.get("model") or "").strip() or None
+        try:
+            model = validate_model_id(str(body.get("model") or "")) or None
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         cwd = str(body.get("cwd") or "").strip() or self._resolve_session_cwd(sid) or None
         return self._enqueue(sid, text, is_new=False, cwd=cwd, model=model)
 
@@ -1386,7 +1485,10 @@ class DeepSeekAdapter(BaseAdapter):
         return 200, {"ok": True, "pinned": pinned}
 
     def switch_model(self, sid: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        model = str(body.get("model") or "").strip()
+        try:
+            model = validate_model_id(str(body.get("model") or ""))
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
         if not model:
             return 400, {"error": "模型不能为空"}
         self._update_meta(sid, model=model)

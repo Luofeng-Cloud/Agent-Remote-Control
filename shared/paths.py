@@ -29,6 +29,18 @@ MEDIA_EXT = {
     ".zip", ".tar", ".gz", ".tgz", ".7z", ".rar",
 }
 
+TEXT_FILENAMES = {
+    "license", "licence", "readme", "makefile", "dockerfile", "containerfile",
+    "procfile", "gemfile", "rakefile", "changelog", "authors", "notice",
+    ".gitignore", ".gitattributes", ".dockerignore", ".editorconfig", ".npmrc",
+    ".prettierrc", ".eslintrc",
+}
+
+
+def is_allowed_media_file(fp: Path) -> bool:
+    """Return True if file extension or known extensionless text filename is allowed."""
+    return fp.suffix.lower() in MEDIA_EXT or fp.name.lower() in TEXT_FILENAMES
+
 TEXT_MIME_EXT = {
     ".txt": "text/plain; charset=utf-8",
     ".md": "text/markdown; charset=utf-8",
@@ -212,7 +224,7 @@ def _resolve_if_allowed_file(raw: str) -> Path | None:
         fp = Path(cand).resolve()
         if not fp.is_file() or is_sensitive_path(fp):
             return None
-        if fp.suffix.lower() not in MEDIA_EXT:
+        if not is_allowed_media_file(fp):
             return None
         return fp
     except OSError:

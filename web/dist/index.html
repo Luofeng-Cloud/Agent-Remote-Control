@@ -2,7 +2,7 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
     <meta name="color-scheme" content="light dark" />
     <script>
       try {
@@ -24,8 +24,10 @@
         var hasKey = function (m, k) { return Boolean(k) && Object.prototype.hasOwnProperty.call(m, k); };
         var ag = new URLSearchParams(location.search).get("agent") || "";
         if (!hasKey(MAP, ag)) {
-          var seg = location.pathname.replace(/^\/v2\/?/, "/").split("/").filter(Boolean)[0] || "";
-          ag = hasKey(MAP, seg) ? seg : (localStorage.getItem("arc2-active-agent") || "");
+          var segs = location.pathname.split("/").filter(Boolean);
+          if (segs.length && segs[segs.length - 1] === "index.html") segs.pop();
+          var lastSeg = segs[segs.length - 1] || "";
+          ag = hasKey(MAP, lastSeg) ? lastSeg : (localStorage.getItem("arc2-active-agent") || "");
         }
         var href = hasKey(MAP, ag) ? MAP[ag] : "";
         if (href) {
@@ -45,10 +47,10 @@
     </script>
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <script type="module" crossorigin src="./assets/index-koiy5RKY.js"></script>
+    <script type="module" crossorigin src="./assets/index-D1g3P3pk.js"></script>
     <link rel="modulepreload" crossorigin href="./assets/vendor-react-DdmBnp4x.js">
-    <link rel="modulepreload" crossorigin href="./assets/vendor-ui-Cmsrw1A7.js">
-    <link rel="stylesheet" crossorigin href="./assets/index-BpH2Th9V.css">
+    <link rel="modulepreload" crossorigin href="./assets/vendor-ui-BAA0XG5m.js">
+    <link rel="stylesheet" crossorigin href="./assets/index-BPE-VVqQ.css">
   </head>
   <body>
     <div id="root"></div>

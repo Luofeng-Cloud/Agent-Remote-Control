@@ -31,8 +31,14 @@ DEFAULT_WEB_PASSWORD = "123456"
 
 _LOGIN_LOCK = threading.Lock()
 _LOGIN_FAILS: dict[str, list[float]] = {}
+_MAX_LOGIN_FAIL_IPS = 1024
 _SECRET_LOCK = threading.Lock()
 _SECRET_CACHE: str | None = None
+
+
+def _ct_eq(a: str, b: str) -> bool:
+    """Constant-time string comparison safe for non-ASCII UTF-8 strings."""
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
 def _ensure_arc2_secret(env_path: Path) -> str:
@@ -183,10 +189,10 @@ def verify_login(arc2_env_path: Path, username: str, password: str) -> tuple[boo
     _, creds = load_credentials(arc2_env_path)
     u = (username or "").strip()
     for c in creds:
-        if u and not hmac.compare_digest(u, c["username"]):
+        if u and not _ct_eq(u, c["username"]):
             continue
         matched = False
-        if c.get("password") and hmac.compare_digest(password, c["password"]):
+        if c.get("password") and _ct_eq(password, c["password"]):
             matched = True
         elif c.get("password_hash") and _verify_scrypt(password, c["password_hash"]):
             matched = True
@@ -259,7 +265,7 @@ def parse_request_auth(headers: Any, arc2_env_path: Path, client_ip: str = "") -
         if proto == "https" and fetch_site != "cross-site" and ts_login:
             ts_lower = ts_login.lower()
             for allow in trusted:
-                if hmac.compare_digest(ts_lower, allow):
+                if _ct_eq(ts_lower, allow):
                     return ts_login, "tailscale"
 
     return None, ""
@@ -270,17 +276,35 @@ def parse_request_user(headers: Any, arc2_env_path: Path, client_ip: str = "") -
     return user
 
 
+def _prune_login_fails_unlocked(now: float) -> None:
+    expired = [k for k, ts_list in _LOGIN_FAILS.items() if not any(now - t < 300 for t in ts_list)]
+    for k in expired:
+        _LOGIN_FAILS.pop(k, None)
+    while len(_LOGIN_FAILS) > _MAX_LOGIN_FAIL_IPS:
+        _LOGIN_FAILS.pop(next(iter(_LOGIN_FAILS)))
+
+
 def is_rate_limited(ip: str) -> bool:
     now = time.time()
     with _LOGIN_LOCK:
+        _prune_login_fails_unlocked(now)
         fails = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < 300]
-        _LOGIN_FAILS[ip] = fails
+        if fails:
+            _LOGIN_FAILS[ip] = fails
+        else:
+            _LOGIN_FAILS.pop(ip, None)
         return len(fails) >= 10
 
 
 def record_login_fail(ip: str) -> None:
+    now = time.time()
     with _LOGIN_LOCK:
-        _LOGIN_FAILS.setdefault(ip, []).append(time.time())
+        _prune_login_fails_unlocked(now)
+        fails = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < 300]
+        fails.append(now)
+        _LOGIN_FAILS[ip] = fails
+        while len(_LOGIN_FAILS) > _MAX_LOGIN_FAIL_IPS:
+            _LOGIN_FAILS.pop(next(iter(_LOGIN_FAILS)))
 
 
 def clear_login_fail(ip: str) -> None:

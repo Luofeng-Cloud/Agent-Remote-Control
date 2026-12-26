@@ -132,12 +132,16 @@ export function Sidebar({
   }, [mobileOpen, onCloseMobile]);
 
   const isArchivedView = filterKey === 'archived';
-  const runningList = sessions.filter(
-    (s) => s.status === 'running' || runningIds.has(s.id)
-  );
-  const normalList = sessions.filter(
-    (s) => !(s.status === 'running' || runningIds.has(s.id))
-  );
+  const runningList = isArchivedView
+    ? []
+    : sessions.filter((s) => s.status === 'running' || runningIds.has(s.id));
+  const normalList = isArchivedView
+    ? sessions
+    : sessions.filter((s) => !(s.status === 'running' || runningIds.has(s.id)));
+  const hasRowActions =
+    currentAgent?.capabilities.rename !== false ||
+    Boolean(currentAgent?.capabilities.pin) ||
+    Boolean(currentAgent?.capabilities.archive);
 
   const filterOptions = currentAgent?.capabilities.filters || [
     { id: 'active', label: '活跃' },
@@ -184,32 +188,34 @@ export function Sidebar({
           </div>
         </button>
 
-        <button
-          type="button"
-          className="session-more-btn"
-          aria-label="会话操作"
-          aria-expanded={menuOpen}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (menuOpen) {
-              setMenuSid(null);
-              setMenuOpenUp(false);
-              return;
-            }
-            const btnRect = e.currentTarget.getBoundingClientRect();
-            const scrollRect = e.currentTarget.closest('.session-scroll')?.getBoundingClientRect();
-            const bottomBound = scrollRect ? Math.min(scrollRect.bottom, window.innerHeight) : window.innerHeight;
-            const topBound = scrollRect ? Math.max(scrollRect.top, 0) : 0;
-            const spaceBelow = bottomBound - btnRect.bottom;
-            const spaceAbove = btnRect.top - topBound;
-            setMenuOpenUp(spaceBelow < 140 && spaceAbove > spaceBelow);
-            setMenuSid(s.id);
-          }}
-        >
-          <MoreHorizontal size={15} />
-        </button>
+        {hasRowActions ? (
+          <button
+            type="button"
+            className="session-more-btn"
+            aria-label="会话操作"
+            aria-expanded={menuOpen}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (menuOpen) {
+                setMenuSid(null);
+                setMenuOpenUp(false);
+                return;
+              }
+              const btnRect = e.currentTarget.getBoundingClientRect();
+              const scrollRect = e.currentTarget.closest('.session-scroll')?.getBoundingClientRect();
+              const bottomBound = scrollRect ? Math.min(scrollRect.bottom, window.innerHeight) : window.innerHeight;
+              const topBound = scrollRect ? Math.max(scrollRect.top, 0) : 0;
+              const spaceBelow = bottomBound - btnRect.bottom;
+              const spaceAbove = btnRect.top - topBound;
+              setMenuOpenUp(spaceBelow < 140 && spaceAbove > spaceBelow);
+              setMenuSid(s.id);
+            }}
+          >
+            <MoreHorizontal size={15} />
+          </button>
+        ) : null}
 
-        {menuOpen ? (
+        {hasRowActions && menuOpen ? (
           <div className={`session-menu${menuOpenUp ? ' open-up' : ''}`} role="menu" onClick={(e) => e.stopPropagation()}>
             {currentAgent?.capabilities.rename !== false ? (
               <button
